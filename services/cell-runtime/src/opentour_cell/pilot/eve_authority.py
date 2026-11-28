@@ -215,6 +215,13 @@ class EveAuthority:
             )
             scanner.check_proposal(grant.spec, claim=claim)
 
+    def proposed_run(self, grant: Grant) -> str | None:
+        """Project a current scanner-bound reservation without claiming it."""
+        if "scan_generation" not in grant.spec:
+            return None
+        self._check_scan(grant, claim=False)
+        return run_ref(grant.reservation_ref, grant.spec)
+
     def claim(self, grant: Grant) -> None:
         """Claim one already charged execution after the Slack HMAC has been verified."""
         ledger, entry = self._reservation(grant)

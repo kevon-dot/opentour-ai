@@ -118,10 +118,17 @@ def test_normal_entry_waits_coalesces_and_fences_native_paid_start(watcher, monk
     stage("b" * 64, next_g)
     with authority.current(scope, write=False) as current:
         assert current.can_control
+        proposed = authority.proposed_run(current)
+        assert proposed == eve_authority.run_ref(spec["reservation_ref"], spec)
+    with scanner.db() as db:
+        assert db.execute("SELECT count(*) FROM proposals").fetchone()[0] == 0
+    assert ledger.get(spec["reservation_ref"]).execution.stage == fd.Stage.RESERVED
     claim()
     claim()
     entry = ledger.get(spec["reservation_ref"]).execution
-    assert entry.submissions == 1 and entry.stage == fd.Stage.SUBMITTING
+    assert (
+        entry.submissions == 1 and entry.stage == fd.Stage.SUBMITTING and entry.job_ref == proposed
+    )
     with pytest.raises(ValueError):
         scanner.check_proposal(spec | {"reservation_ref": "another-job"}, claim=True)
     with scanner.db() as db:

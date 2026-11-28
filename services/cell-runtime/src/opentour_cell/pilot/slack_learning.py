@@ -69,6 +69,7 @@ class LearningPlan:
     can_improve: bool
     current_run: str | None
     approval_revision: str = ""
+    proposed_run_ref: str | None = None
 
 
 def bind_approval(terms: list[object], revision: str) -> list[object]:

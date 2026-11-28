@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 from opentour_cell.pilot import eve_learning_service as eve
-from opentour_cell.pilot.eve_exchange import digest
+from opentour_cell.pilot.eve_exchange import digest, run_ref
 from opentour_cell.pilot.slack_adapter import Journal, _json
 from opentour_cell.pilot.slack_learning import LearningScope
 
@@ -46,6 +46,12 @@ class Authority:
         self.claimed = {}
         self.active = True
         self.lock = False
+
+    def proposed_run(self, grant):
+        assert self.lock and grant is self.grant
+        if "scan_generation" not in grant.spec:
+            return None
+        return run_ref(grant.reservation_ref, grant.spec)
 
     def claim(self, grant):
         assert self.lock and grant is self.grant
@@ -436,11 +442,12 @@ def test_paid_start_rechecks_installed_authority_after_preview(ready, monkeypatc
 
 
 def _exercise_private_card(ready, monkeypatch):
-    from test_reviewer_workflow import buttons, screen
+    from test_reviewer_workflow import buttons
     from test_slack_eve_controls import content, press_payload
 
     h = ready.h
     cfg, auth, exchange = _install_private_eve(ready)
+    auth.grant.spec.update(scan_generation=1, source_snapshot="a" * 64)
     posts, updates = [], []
 
     def post(**payload):
@@ -456,12 +463,23 @@ def _exercise_private_card(ready, monkeypatch):
     monkeypatch.setattr(h.slack, "chat_postMessage", post)
     monkeypatch.setattr(h.slack, "chat_update", update, raising=False)
 
-    view, pin = _preview_private_eve(ready, cfg.reviewer)
-    submission = h.action(view, "ot_learning_improve", pin, cfg.reviewer)
+    view, modal_pin = _preview_private_eve(ready, cfg.reviewer)
+    h.app.sync_learning_card()
+    h.app.sync_learning_card()
+    assert len(posts) == 1 and not updates and not auth.claim_calls
+    proposal = posts[0]
+    assert buttons(proposal) == {"ot_learning_improve": modal_pin}
+    assert "Approve and train" in str(proposal) and "USD 0.12" in content(proposal)
+    assert "awaiting trainer" not in content(proposal).lower()
+    assert auth.grant.spec["source_snapshot"] not in str(proposal)
+    assert exchange.get(auth.grant.reservation_ref) is None
+    submission = press_payload(proposal, "ot_learning_improve")
+    h.send("interactive", submission)
+    h.send("interactive", submission)
+    h.action(view, "ot_learning_improve", modal_pin, cfg.reviewer)
     row = exchange.get(auth.grant.reservation_ref)
     run_ref = row["run_ref"]
-    assert row["state"] == "queued" and run_ref in str(screen(h, view))
-    h.send("interactive", submission)
+    assert row["state"] == "queued" and len(auth.claim_calls) == 1
 
     def observe(state, step, seconds, checkpoint=None):
         current = exchange.get(auth.grant.reservation_ref)
@@ -523,7 +541,7 @@ def _exercise_private_card(ready, monkeypatch):
     assert "Watching continues" in content(stopped) and not buttons(stopped)
     assert "Confirmed checkpoint · Step 4" in content(stopped)
     h.app.sync_learning_card()
-    assert len(posts) == 1 and len(updates) == 10
+    assert len(posts) == 1 and len(updates) == 11
     with exchange.transaction() as db:
         assert db.execute("SELECT count(*) FROM eve_jobs").fetchone()[0] == 1
         assert [r[0] for r in db.execute("SELECT action FROM eve_controls ORDER BY rowid")] == [
@@ -531,6 +549,105 @@ def _exercise_private_card(ready, monkeypatch):
             "resume",
             "stop",
         ]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "app",
+        "actor",
+        "workspace",
+        "channel",
+        "thread",
+        "message",
+        "pin",
+        "expired",
+        "withdrawn",
+        "role",
+        "membership",
+        "changed_plan",
+        "uncertain_render",
+    ],
+)
+def test_private_proposal_denies_foreign_and_stale_clicks(ready, monkeypatch, change):
+    from test_slack_eve_controls import press_payload
+
+    h = ready.h
+    cfg, auth, exchange = _install_private_eve(ready)
+    posts = []
+
+    def post(**payload):
+        posts.append(payload)
+        return {"ok": True, "channel": cfg.channel, "ts": "101.101"}
+
+    monkeypatch.setattr(h.slack, "chat_postMessage", post)
+    h.app.sync_learning_card()
+    assert not posts  # A compatibility manifest lacking a scanner proposal cannot notify.
+    auth.grant.spec.update(scan_generation=1, source_snapshot="a" * 64)
+    h.app.sync_learning_card()
+    assert len(posts) == 1
+    event = press_payload(posts[0], "ot_learning_improve")
+    if change == "app":
+        event["api_app_id"] = "AFOREIGN"
+    elif change == "actor":
+        event["user"]["id"] = "UFOREIGN"
+    elif change == "workspace":
+        event["team"]["id"] = "TFOREIGN"
+    elif change == "channel":
+        event["channel"]["id"] = event["container"]["channel_id"] = "CFOREIGN"
+    elif change == "thread":
+        event["message"]["thread_ts"] = "222.222"
+    elif change == "message":
+        event["message"]["ts"] = event["container"]["message_ts"] = "222.222"
+    elif change == "pin":
+        event["actions"][0]["value"] = "forged"
+    elif change == "expired":
+        monkeypatch.setattr(eve.time, "time", lambda: auth.grant.spec["deadline"])
+    elif change == "withdrawn":
+        auth.active = False
+    elif change == "role":
+        h.config["users"][cfg.reviewer]["roles"].remove("review")
+        h.save()
+    elif change == "membership":
+        h.slack.members.remove(cfg.reviewer)
+    elif change == "changed_plan":
+        auth.grant.spec["source_snapshot"] = "b" * 64
+    else:
+        with h.app.journal.db() as db:
+            db.execute("UPDATE learning_cards SET rendered=NULL")
+    h.send("interactive", event)
+    assert not auth.claim_calls and exchange.get(auth.grant.reservation_ref) is None
+
+
+@pytest.mark.parametrize("uncertain", [False, True])
+def test_private_proposal_persists_one_claim_over_restart(ready, monkeypatch, uncertain):
+    from test_reviewer_workflow import restart
+    from test_slack_eve_controls import press_payload
+
+    h = ready.h
+    _, auth, exchange = _install_private_eve(ready)
+    auth.grant.spec.update(scan_generation=1, source_snapshot="a" * 64)
+    service = h.app.learning_service
+    sends = []
+
+    def post(**payload):
+        sends.append(payload)
+        if uncertain:
+            raise TimeoutError("generated missing reply")
+        return {"ok": True, "channel": payload["channel"], "ts": "101.101"}
+
+    monkeypatch.setattr(h.slack, "chat_postMessage", post)
+    if uncertain:
+        with pytest.raises(TimeoutError):
+            h.app.sync_learning_card()
+    else:
+        h.app.sync_learning_card()
+    restart(h)
+    h.app.learning_service = service
+    h.app.sync_learning_card()
+    assert len(sends) == 1 and not auth.claim_calls
+    h.send("interactive", press_payload(sends[0], "ot_learning_improve"))
+    assert bool(exchange.get(auth.grant.reservation_ref)) == (not uncertain)
 
 
 def test_home_and_private_card_control_same_exchange_run(ready, monkeypatch):
@@ -596,7 +713,7 @@ def qualified_eve_sdk_card_controls(ready, monkeypatch):
     monkeypatch.setattr(h.app, "web", sdk)
     monkeypatch.setattr(h, "send", send)
     _exercise_private_card(ready, monkeypatch)
-    assert api.count("chat.postMessage") == 1 and api.count("chat.update") == 10
+    assert api.count("chat.postMessage") == 1 and api.count("chat.update") == 11
     assert {"views.publish", "views.open", "views.update"} <= set(api)
 
 

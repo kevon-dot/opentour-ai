@@ -973,7 +973,8 @@ def learning_plan_modal(context: str, plan: LearningPlan, pin: str) -> Block:
     if plan.can_benchmark:
         controls.append(_button("Run benchmark", "ot_learning_benchmark", pin))
     if plan.can_improve:
-        controls.append(_button("Run improvement", "ot_learning_improve", pin))
+        label = "Approve and train" if plan.proposed_run_ref else "Run improvement"
+        controls.append(_button(label, "ot_learning_improve", pin))
     else:
         blocks.append(
             _section("Improvement unavailable · Ask the owner to check training readiness.")
@@ -983,6 +984,20 @@ def learning_plan_modal(context: str, plan: LearningPlan, pin: str) -> Block:
     if controls:
         blocks.append(_actions(*controls))
     return _modal("Learning plan", "ot_learning_plan", context, blocks)
+
+
+def learning_proposal_blocks(plan: LearningPlan, pin: str) -> list[Block]:
+    dollars, cents = divmod(plan.spend_cap_cents, 100)
+    return [
+        _section("Training approval requested"),
+        _section(
+            f"Fit proposal · {_ref(plan.plan_ref)}\n"
+            f"Model route · {_ref(plan.model_route)}\n"
+            f"Frozen benchmark · {_ref(plan.benchmark_ref)}\n"
+            f"Maximum spend for one fit · USD {dollars}.{cents:02d}"
+        ),
+        _actions(_button("Approve and train", "ot_learning_improve", pin)),
+    ]
 
 
 def learning_progress_blocks(
