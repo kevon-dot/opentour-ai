@@ -514,7 +514,7 @@ def replay(args: argparse.Namespace) -> None:
     baseline_inputs = replay_inputs(read_file(args.inputs))
     manifest = read_file(args.adapter / "manifest.json", expected_sha)
     simple_inputs = {}
-    if paired:
+    if membership_path is not None:
         if not re.fullmatch(
             r"[a-f0-9]{64}", str(manifest.get("reservation_digest", ""))
         ) or not manifest.get("reservation_ref"):
