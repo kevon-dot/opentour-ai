@@ -67,6 +67,8 @@ class Exchange:
             columns = {r[1] for r in db.execute("PRAGMA table_info(eve_jobs)")}
             if "reported" not in columns:
                 db.execute("ALTER TABLE eve_jobs ADD COLUMN reported INTEGER NOT NULL DEFAULT 0")
+            if "candidate_manifest_sha256" not in columns:
+                db.execute("ALTER TABLE eve_jobs ADD COLUMN candidate_manifest_sha256 TEXT")
             db.execute("""CREATE TABLE IF NOT EXISTS eve_controls(
                 reservation_ref TEXT NOT NULL, key TEXT NOT NULL, action TEXT NOT NULL,
                 revision TEXT NOT NULL, PRIMARY KEY(reservation_ref,key))""")
@@ -225,7 +227,19 @@ class Exchange:
         checkpoint: int | None = None,
         seconds: int | None = None,
         trainer_id: str | None = None,
+        candidate_manifest_sha256: str | None = None,
     ) -> None:
+        if state == "completed":
+            if (
+                step != row["total_steps"]
+                or not trainer_id
+                or (row["trainer_id"] is not None and trainer_id != row["trainer_id"])
+                or not isinstance(candidate_manifest_sha256, str)
+                or not re.fullmatch(r"[a-f0-9]{64}", candidate_manifest_sha256)
+            ):
+                raise ValueError("eve_candidate_receipt_required")
+        elif candidate_manifest_sha256 is not None:
+            raise ValueError("eve_candidate_requires_completion")
         # A Slack click may land between observation and acknowledgement. Its revision wins.
         if state not in TERMINAL | {
             "running",
@@ -241,7 +255,9 @@ class Exchange:
                 """UPDATE eve_jobs SET state=?,version=version+(state!=?),requested=?,
                    completed_steps=coalesce(?,completed_steps),checkpoint_step=coalesce(?,checkpoint_step),
                    active_seconds=coalesce(?,active_seconds),trainer_id=coalesce(?,trainer_id),
-                   heartbeat=? WHERE reservation_ref=? AND version=?""",
+                   candidate_manifest_sha256=coalesce(?,candidate_manifest_sha256),
+                   heartbeat=? WHERE reservation_ref=? AND version=?
+                   AND (candidate_manifest_sha256 IS NULL OR candidate_manifest_sha256=?)""",
                 (
                     state,
                     state,
@@ -250,8 +266,10 @@ class Exchange:
                     checkpoint,
                     seconds,
                     trainer_id,
+                    candidate_manifest_sha256,
                     time.time(),
                     row["reservation_ref"],
                     row["version"],
+                    candidate_manifest_sha256,
                 ),
             )

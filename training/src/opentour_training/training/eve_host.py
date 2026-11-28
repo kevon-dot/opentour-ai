@@ -17,8 +17,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from opentour_training.training.eve_run import TERMINAL, Run
-from opentour_training.training.eve_sft import BASE_REVISION
+from opentour_training.training.eve_run import ADAPTER_FILES, TERMINAL, Run, file_hashes
+from opentour_training.training.eve_sft import BASE_REVISION, read_file
 
 
 def staged_input(directory: Path, checksum: str) -> Path:
@@ -35,6 +35,26 @@ def staged_input(directory: Path, checksum: str) -> Path:
         ):
             raise ValueError("eve_input_digest_mismatch")
     return path
+
+
+def candidate_receipt(path: Path, job: dict[str, Any], state: dict[str, Any]) -> str:
+    if path.is_symlink() or not path.is_dir():
+        raise ValueError("missing_eve_candidate")
+    checksum = file_hashes(path, ("manifest.json",))["manifest.json"]
+    manifest = read_file(path / "manifest.json", checksum)
+    if (
+        not isinstance(manifest, dict)
+        or manifest.get("schema") != "opentour.training.eve-rehearsal.v1"
+        or manifest.get("run_id") != state["run_id"]
+        or manifest.get("base_revision") != job["spec"]["model_revision"]
+        or manifest.get("reservation_ref") != job["reservation_ref"]
+        or manifest.get("reservation_digest") != job["spec_digest"]
+        or state["completed_steps"] != job["total_steps"]
+        or manifest.get("steps") != job["total_steps"]
+        or manifest.get("adapter_files") != file_hashes(path, ADAPTER_FILES)
+    ):
+        raise ValueError("eve_candidate_lineage_mismatch")
+    return checksum
 
 
 class TrainerHost:
@@ -198,6 +218,12 @@ class TrainerHost:
                     return
         if observed == "stopped" and expired:
             observed = "expired"
+        receipt = None
+        if observed == "completed":
+            try:
+                receipt = candidate_receipt(root / "candidate", job, state)
+            except (OSError, TypeError, KeyError, ValueError):
+                observed = "held"
         pending = {"pausing": "pause", "stopping": "stop", "resuming": "resume"}.get(observed)
         self.exchange.observe(
             job,
@@ -207,6 +233,7 @@ class TrainerHost:
             seconds=int(state["active_seconds"]),
             trainer_id=state["run_id"],
             checkpoint=state["completed_steps"] if observed == "paused" else None,
+            candidate_manifest_sha256=receipt,
         )
 
 
