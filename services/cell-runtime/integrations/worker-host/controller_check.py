@@ -1,12 +1,44 @@
 """Read current native enrollment as the service identity before activating the controller."""
 
 import os
+import re
 import sys
+from importlib import metadata
 from pathlib import Path
+
+
+def runtime(release: Path) -> None:
+    """Check the service's actual virtual environment against the verified release lock."""
+    host = release.parent.parent
+    env = (host / "pilot-venv").resolve()
+    if (
+        sys.version_info[:3] != (3, 12, 16)
+        or Path(sys.prefix).resolve() != env
+        or Path(sys.base_prefix).resolve() != (host / "python").resolve()
+    ):
+        raise ValueError("foreign_controller_interpreter")
+    lock = (release / "integrations/slack/requirements.txt").read_text()
+    for name, version in re.findall(r"^([a-zA-Z0-9-]+)==([.a-zA-Z0-9]+)", lock, re.MULTILINE):
+        dist = metadata.distribution(name)
+        if dist.version != version or not Path(str(dist.locate_file(""))).resolve().is_relative_to(
+            env
+        ):
+            raise ValueError("controller_dependency_mismatch")
+    # These native imports also reject broken extensions with otherwise correct version metadata.
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from pydantic_core import SchemaValidator
+    from slack_sdk import WebClient
+
+    SchemaValidator({"type": "none"}).validate_python(None)
+    if ec.SECP256R1().key_size != 256 or not callable(WebClient):
+        raise ValueError("controller_dependencies_unavailable")
 
 
 def check() -> None:
     release = Path(__file__).resolve().parents[2]
+    runtime(release)
+    if sys.argv[1:] == ["--runtime"]:
+        return
     sys.path.insert(0, str(release / "opentour-slack.pyz"))
     from opentour_cell.pilot import autonomous_cycle, eve_scan, signed_records
     from opentour_cell.pilot.intake_mcp import IntakePrincipal

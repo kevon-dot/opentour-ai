@@ -27,6 +27,8 @@ CURRENT = RELEASES / "current"
 UNITS = Path("/etc/systemd/system")
 DATA = Path("/var/lib/opentour-worker")
 PYTHON = PREFIX / "python/bin/python3"
+VENV = PREFIX / "pilot-venv"
+SITE_ENV = Path("/etc/opentour-worker/site.env")
 SERVICES = ("opentour-cycle.service",)
 SOCKET_BINDING = Path("/etc/opentour-worker/slack-unit")
 HOST = Path("integrations/worker-host")
@@ -104,8 +106,11 @@ def package(filename: Path) -> tuple[str, dict[str, Any], dict[str, bytes]]:
         require(target not in entries or entries[target] == data, "host_asset_conflict")
         if name in SERVICES:
             data = data.replace(b"/opt/opentour/current/", b"/opt/opentour/pilot-releases/current/")
+            data = data.replace(
+                b"/opt/opentour/python/bin/python3 ", b"/opt/opentour/pilot-venv/bin/python "
+            )
             preflight = (
-                b"Type=exec\nExecStartPre=/opt/opentour/python/bin/python3 -I -B "
+                b"Type=exec\nExecStartPre=/opt/opentour/pilot-venv/bin/python -I -B "
                 b"/opt/opentour/pilot-releases/current/integrations/worker-host/controller_check.py\n"
             )
             data = data.replace(b"ExecStart=", preflight + b"ExecStart=", 1)
@@ -168,14 +173,22 @@ def run(args: list[str], *, timeout: int = 30) -> subprocess.CompletedProcess[by
     )
 
 
+def trusted_parents(path: Path, checked: set[Path]) -> None:
+    for parent in reversed(path.parents):
+        if parent not in checked:
+            trusted(parent, directory=True)
+            checked.add(parent)
+
+
 def runtime_ready(digests: dict[str, str]) -> bool:
     """Verify the vendor interpreter, libraries and standard library against its pinned archive."""
     archive = PREFIX / "python-runtime.tgz"
     if not archive.is_file() or not PYTHON.is_file():
         return False
     try:
+        checked: set[Path] = set()
+        trusted_parents(archive, checked)
         trusted(archive)
-        trusted(PREFIX, directory=True)
         with archive.open("rb") as source:
             checksum = hashlib.sha256()
             for chunk in iter(lambda: source.read(1024 * 1024), b""):
@@ -186,6 +199,7 @@ def runtime_ready(digests: dict[str, str]) -> bool:
             with tarfile.open(fileobj=source, mode="r|gz") as vendor:
                 for member in vendor:
                     dst = PREFIX / member.name
+                    trusted_parents(dst, checked)
                     if member.isdir():
                         trusted(dst, directory=True)
                     elif member.issym():
@@ -203,17 +217,79 @@ def runtime_ready(digests: dict[str, str]) -> bool:
         return False
 
 
-def approved_socket(release: Path) -> bool:
-    """Check only the admin-named service. The launcher never reads its credentials."""
-    if not SOCKET_BINDING.is_file():
+def venv_ready(release: Path) -> bool:
+    python = VENV / "bin/python"
+    if not python.is_file() or not (release / HOST / "controller_check.py").is_file():
         return False
-    trusted(SOCKET_BINDING)
-    unit = SOCKET_BINDING.read_text().strip()
+    try:
+        checked: set[Path] = set()
+        trusted_parents(python, checked)
+        for path in VENV.rglob("*"):
+            if path.is_symlink():
+                target = path.resolve(strict=True)
+                require(
+                    target.is_relative_to(VENV) or target.is_relative_to(PREFIX / "python"),
+                    "foreign_venv_file",
+                )
+                trusted_parents(target, checked)
+                trusted(target, directory=target.is_dir())
+            else:
+                trusted(path, directory=path.is_dir())
+        # The venv may symlink or copy its base executable. Pin either form.
+        if sha(python.read_bytes()) != sha(PYTHON.read_bytes()):
+            return False
+        return controller_probe(release, "--runtime").returncode == 0
+    except (Hold, OSError, subprocess.SubprocessError):
+        return False
+
+
+def controller_probe(release: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
+    return run(
+        [
+            "/usr/sbin/runuser",
+            "-u",
+            "opentour-worker",
+            "--",
+            str(VENV / "bin/python"),
+            "-I",
+            "-B",
+            str(release / HOST / "controller_check.py"),
+            *args,
+        ]
+    )
+
+
+def socket_unit(binding: Path) -> str | None:
+    if not os.path.lexists(binding):
+        return None
+    trusted_parents(binding, set())
+    trusted(binding)
+    name = binding.read_text().strip()
     require(
-        re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9@_.-]{0,126}\.service", unit) and unit not in SERVICES,
+        re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9@_.-]{0,126}\.service", name) and name not in SERVICES,
         "invalid_slack_unit_binding",
     )
-    if run([SYSTEMCTL, "is-active", "--quiet", unit]).returncode:
+    return name
+
+
+def socket_command(args: list[bytes], cwd: Path, exe: Path, release: Path) -> bool:
+    if args[-1:] == [b"--auto-flush-zapier"]:
+        args = args[:-1]
+    if len(args) != 6 or sorted(args[1:3]) != [b"-B", b"-I"] or args[4] != b"slack":
+        return False
+    interpreter = cwd / os.fsdecode(args[0])
+    return (
+        interpreter.parent.parent.resolve() == VENV.resolve()
+        and interpreter.resolve() == exe.resolve()
+        and exe.resolve() in {(VENV / "bin/python").resolve(), PYTHON.resolve()}
+        and (cwd / os.fsdecode(args[3])).resolve() == release / "opentour-slack.pyz"
+        and (cwd / os.fsdecode(args[5])).resolve() == DATA / "slack.json"
+    )
+
+
+def approved_socket(release: Path) -> bool:
+    unit = socket_unit(SOCKET_BINDING)
+    if not unit or run([SYSTEMCTL, "is-active", "--quiet", unit]).returncode:
         return False
     pid = run([SYSTEMCTL, "show", unit, "--property=MainPID", "--value"]).stdout.strip()
     if not re.fullmatch(rb"[1-9][0-9]{0,9}", pid):
@@ -221,20 +297,25 @@ def approved_socket(release: Path) -> bool:
     proc = Path("/proc") / pid.decode("ascii")
     if proc.stat().st_uid != pwd.getpwnam("opentour-worker").pw_uid:
         return False
-    args = [
-        arg
-        for arg in (proc / "cmdline").read_bytes().split(b"\0")
-        if arg and arg != b"--auto-flush-zapier"
-    ]
-    return (
-        (proc / "exe").resolve() == PYTHON.resolve()
-        and any(
-            Path(os.fsdecode(arg)).resolve() == release / "opentour-slack.pyz"
-            for arg in args
-            if arg.endswith(b"/opentour-slack.pyz")
-        )
-        and args[-2:] == [b"slack", os.fsencode(DATA / "slack.json")]
+    args = (proc / "cmdline").read_bytes().split(b"\0")
+    return bool(
+        args and args[-1] == b"" and socket_command(args[:-1], proc / "cwd", proc / "exe", release)
     )
+
+
+def private_environments() -> bool:
+    try:
+        for path in (SITE_ENV, SITE_ENV.with_name("cycle.env")):
+            if path != SITE_ENV and not os.path.lexists(path):
+                continue
+            trusted_parents(path, set())
+            trusted(path)
+            require(
+                stat.S_IMODE(path.stat().st_mode) == 0o600, "private_service_environment_required"
+            )
+        return True
+    except (OSError, Hold):
+        return False
 
 
 def doctor(release: Path, meta: dict[str, Any], digests: dict[str, str]) -> list[str]:
@@ -245,7 +326,8 @@ def doctor(release: Path, meta: dict[str, Any], digests: dict[str, str]) -> list
         held.append(
             "platform_custodian: deliver a worker with the approved compiled registry root pin"
         )
-    if not runtime_ready(digests):
+    base_ready = runtime_ready(digests)
+    if not base_ready:
         held.append(
             "installer: verify the root-owned CPython 3.12.16 tree and pinned offline archive"
         )
@@ -263,33 +345,23 @@ def doctor(release: Path, meta: dict[str, Any], digests: dict[str, str]) -> list
             raise KeyError
     except KeyError:
         held.append("host_custodian: provision separate locked worker and health identities")
+    if not base_ready or not venv_ready(release):
+        held.append(
+            "installer: create the pinned pilot-venv and install its hash-locked Slack dependencies"
+        )
     if not DATA.is_mount():
         held.append("host_custodian: mount the private persistent worker volume")
     if not (DATA / "slack.json").is_file() or not approved_socket(release):
         held.append(
             "workspace_admin: connect the approved app via Socket Mode and bind its existing unit"
         )
-    if not Path("/etc/opentour-worker/site.env").is_file() or not (DATA / "cycle.json").is_file():
+    if not private_environments() or not (DATA / "cycle.json").is_file():
         held.append("source_custodian: stage the private site and cycle configuration")
     if not held:
-        site_env = Path("/etc/opentour-worker/site.env")
-        trusted(site_env)
-        require(not site_env.stat().st_mode & 0o077, "private_service_environment_required")
         if not release.is_dir():
             held.append("installer: stage this release with opentour-pilot install")
         else:
-            probe = run(
-                [
-                    "/usr/sbin/runuser",
-                    "-u",
-                    "opentour-worker",
-                    "--",
-                    str(PYTHON),
-                    "-I",
-                    "-B",
-                    str(release / HOST / "controller_check.py"),
-                ]
-            )
+            probe = controller_probe(release)
             if probe.returncode:
                 held.append(
                     "engagement_custodians: verify issuer, ledger, source pair, mandate, reviewer "
@@ -320,27 +392,75 @@ def activate(release: Path) -> None:
             not actual or Path(actual).resolve() == release / HOST / name,
             "existing_service_conflict",
         )
-    for path, target in links.items():
-        if not path.is_symlink():
-            path.symlink_to(target)
-    systemctl("daemon-reload")
-    active = {
-        name for name in SERVICES if run([SYSTEMCTL, "is-active", "--quiet", name]).returncode == 0
-    }
-    enabled = {
-        name for name in SERVICES if run([SYSTEMCTL, "is-enabled", "--quiet", name]).returncode == 0
+    bound = socket_unit(SOCKET_BINDING)
+    if bound is None:
+        raise Hold("workspace_admin_bind_socket_before_activation")
+    receipt = release.with_suffix(".slack-unit")
+    if os.path.lexists(receipt):
+        require(socket_unit(receipt) == bound, "socket_binding_changed")
+    else:
+        # A lost activation response must retain the name of the externally managed service.
+        with tempfile.TemporaryDirectory(dir=release.parent) as tmp:
+            staged = Path(tmp) / "unit"
+            with staged.open("x") as output:
+                output.write(bound + "\n")
+                output.flush()
+                os.fsync(output.fileno())
+            staged.replace(receipt)
+    created = []
+    try:
+        for path, target in links.items():
+            if not path.is_symlink():
+                path.symlink_to(target)
+                created.append(path)
+        systemctl("daemon-reload")
+        for name in SERVICES:
+            fragment = run([SYSTEMCTL, "show", name, "--property=FragmentPath", "--value"])
+            drops = run([SYSTEMCTL, "show", name, "--property=DropInPaths", "--value"])
+            require(
+                fragment.returncode == 0
+                and Path(fragment.stdout.decode().strip()).resolve() == release / HOST / name
+                and drops.returncode == 0
+                and not drops.stdout.strip(),
+                "unexpected_effective_service",
+            )
+    except (Hold, OSError, subprocess.SubprocessError):
+        for path in created:
+            if linked(path, links[path]):
+                path.unlink()
+        systemctl("daemon-reload")
+        raise
+    prior = {
+        name: (unit_flag(name, "is-active"), unit_flag(name, "is-enabled")) for name in SERVICES
     }
     try:
         systemctl("enable", "--now", *SERVICES)
         for name in SERVICES:
             systemctl("is-active", "--quiet", name)
-    except Hold:
-        for name in SERVICES:
-            if name not in active:
-                run([SYSTEMCTL, "stop", name])
-            if name not in enabled:
-                run([SYSTEMCTL, "disable", name])
+    except (Hold, OSError, subprocess.SubprocessError):
+        confirmed = True
+        for name, (active, enabled) in prior.items():
+            for keep, verb in ((active, "stop"), (enabled, "disable")):
+                if not keep:
+                    try:
+                        systemctl(verb, name)
+                    except (Hold, OSError, subprocess.SubprocessError):
+                        confirmed = False
+            try:
+                confirmed &= (active, enabled) == (
+                    unit_flag(name, "is-active"),
+                    unit_flag(name, "is-enabled"),
+                )
+            except (Hold, OSError, subprocess.SubprocessError):
+                confirmed = False
+        require(confirmed, "systemd_state_unconfirmed_check_owned_cycle")
         raise
+
+
+def unit_flag(name: str, operation: str) -> bool:
+    rc = run([SYSTEMCTL, operation, "--quiet", name]).returncode
+    require(rc in ({0, 3} if operation == "is-active" else {0, 1}), "systemd_state_unavailable")
+    return rc == 0
 
 
 def uninstall(release: Path, files: dict[str, bytes]) -> None:
@@ -348,7 +468,16 @@ def uninstall(release: Path, files: dict[str, bytes]) -> None:
         return
     validate(release, files)
     owned = [name for name in SERVICES if linked(UNITS / name, release / HOST / name)]
-    require(not approved_socket(release), "workspace_admin_stop_external_socket_before_uninstall")
+    receipt = release.with_suffix(".slack-unit")
+    previous = socket_unit(receipt)
+    require(previous or (not owned and not linked(CURRENT, release)), "socket_binding_unavailable")
+    for unit in {previous, socket_unit(SOCKET_BINDING)} - {None}:
+        assert unit is not None
+        state = run([SYSTEMCTL, "show", unit, "--property=ActiveState", "--value"])
+        require(
+            state.returncode == 0 and state.stdout.strip() in {b"inactive", b"failed"},
+            "workspace_admin_stop_external_socket_before_uninstall",
+        )
     if owned:
         systemctl("disable", "--now", *owned)
         for name in owned:
@@ -359,6 +488,8 @@ def uninstall(release: Path, files: dict[str, bytes]) -> None:
     if linked(CURRENT, release):
         CURRENT.unlink()
     shutil.rmtree(release)
+    if previous:
+        receipt.unlink()
 
 
 def main() -> int:
