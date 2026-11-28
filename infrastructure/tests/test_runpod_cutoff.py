@@ -9,6 +9,10 @@ from urllib.parse import parse_qs, urlsplit
 
 from infrastructure.runpod_cutoff import MARKER, arm, binding, connect, discover, tick
 
+IMAGE = "example.invalid/eve@sha256:" + "a" * 64
+GPU = "fixture-80gb"
+SHAPE: dict[str, Any] = {"overhead": 10, "gpu": GPU, "image": IMAGE, "disk": 240}
+
 
 class Inventory:
     def __init__(self) -> None:
@@ -52,7 +56,7 @@ class CutoffTest(unittest.TestCase):
         self.db = connect(self.directory)
         self.addCleanup(lambda: self.db.close())
         self.api = Inventory()
-        arm(self.db, 1000, cents=60, hourly=360, seconds=9999)
+        arm(self.db, 1000, cents=60, hourly=360, seconds=9999, **SHAPE)
 
     def poll(self, now: int) -> str:
         return tick(self.db, now, "fixture-controller", self.api.request)
@@ -62,7 +66,18 @@ class CutoffTest(unittest.TestCase):
         return binding(self.db, 1000)
 
     def admit(self, config: dict[str, Any]) -> None:
-        pod = {"id": "fixture-pod", "name": config["name"], "env": config["env"]}
+        pod = {
+            "id": "fixture-pod",
+            "name": config["name"],
+            "env": config["env"],
+            "cost": 3.50,
+            "disk": 240,
+            "gpu": {"id": GPU, "count": 1},
+            "cloud": "SECURE",
+            "image": IMAGE,
+            "mounts": {},
+            "locked": False,
+        }
         self.api.pages.append([pod])
         self.api.details[pod["id"]] = dict(pod)
 
@@ -76,7 +91,7 @@ class CutoffTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             binding(self.db, 1001)
         with self.assertRaises(sqlite3.IntegrityError):
-            arm(self.db, 1100, 500, 20, 3600)
+            arm(self.db, 1100, 500, 20, 3600, **SHAPE)
         self.admit(config)
         self.assertIn("monitoring", self.poll(1419))
         self.assertEqual(self.api.deleted, [])
@@ -109,8 +124,10 @@ class CutoffTest(unittest.TestCase):
 
     def test_refuses_name_only_marker_only_and_ambiguous(self) -> None:
         config = self.claim()
-        self.api.pages = [[{"id": "a", "name": config["name"], "env": {}}],
-                          [{"id": "b", "name": "different", "env": config["env"]}]]
+        self.api.pages = [
+            [{"id": "a", "name": config["name"], "env": {}}],
+            [{"id": "b", "name": "different", "env": config["env"]}],
+        ]
         self.assertIn("late admission", self.poll(1420))
         self.admit(config)
         self.api.pages[0].append({"id": "copy", "name": config["name"], "env": config["env"]})
@@ -143,15 +160,51 @@ class CutoffTest(unittest.TestCase):
     def test_bad_pagination_and_bad_id_do_not_choose_a_target(self) -> None:
         def loop(method: str, path: str) -> tuple[int, Any]:
             return 200, {"pods": [], "pagination": {"hasNextPage": True, "nextCursor": "same"}}
+
         with self.assertRaisesRegex(ValueError, "repeated"):
             discover(loop, "marker")
         self.api.pages = [[{"id": "../wrong", "name": "eve-marker", "env": {MARKER: "marker"}}]]
         with self.assertRaisesRegex(ValueError, "invalid Pod id"):
             discover(self.api.request, "marker")
 
+    def test_bound_id_present_without_markers_prevents_confirmation(self) -> None:
+        self.admit(self.claim())
+        self.poll(1000)
+        self.api.pages = [[], [{"name": "renamed", "env": {}, "id": "fixture-pod"}]]
+        del self.api.details["fixture-pod"]
+        with self.assertRaisesRegex(RuntimeError, "disagree"):
+            self.poll(1410)
+        self.assertFalse(self.db.execute("SELECT gone FROM rental").fetchone()[0])
+
+    def test_rejects_excessive_compute_or_shape_changes_on_every_observation(self) -> None:
+        self.admit(self.claim())
+        self.assertIn("monitoring", self.poll(1001))
+        self.api.remove_on_delete = False
+        original = self.api.details["fixture-pod"]
+        for update in (
+            {"cost": 3.51},
+            {"cost": float("nan")},
+            {"cost": None},
+            {"cost": -2},
+            {"gpu": {"id": GPU, "count": 2}},
+            {"image": "other"},
+            {"disk": 500},
+            {"mounts": {"network": [{"id": "other"}]}},
+            {"mounts": {"persistent": {"size": 10}}},
+            {"locked": True},
+            {"cloud": "COMMUNITY"},
+        ):
+            with self.subTest(field=list(update)):
+                self.db.execute("UPDATE rental SET deadline=1420")
+                self.api.details["fixture-pod"] = {**original, **update}
+                self.assertIn("requested", self.poll(1002))
+                self.assertEqual(self.db.execute("SELECT deadline FROM rental").fetchone()[0], 1002)
+        self.api.details["fixture-pod"] = original
+        self.assertIn("requested", self.poll(1003))
+
     def test_time_limited_window_and_insufficient_funds(self) -> None:
         self.db.execute("DELETE FROM rental")
         with self.assertRaises(ValueError):
-            arm(self.db, 1000, 1, 500, 50)
-        arm(self.db, 1000, 500, 5, 600)
+            arm(self.db, 1000, 1, 500, 50, **SHAPE)
+        arm(self.db, 1000, 500, 25, 600, **SHAPE)
         self.assertEqual(self.claim()["deadline"], 1420)

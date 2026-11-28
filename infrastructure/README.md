@@ -19,9 +19,12 @@ unit with systemd. The unit creates its private state directory.
 Run the following subcommands as the service user with
 `python3 /opt/opentour/runpod_cutoff.py --state /var/lib/opentour-runpod-cutoff`.
 
-1. Use `arm --cap-cents N --all-in-cents-per-hour R --max-seconds T` with the
-   authorized limit and a rounded-up price covering GPU, disk and any applicable taxes.
-   Use an immediate-admission Pod with Pod-local storage. Queued creates and separately
+1. Use `arm` with `--cap-cents`, `--max-seconds`, `--all-in-cents-per-hour`,
+   `--noncompute-cents-per-hour`, `--gpu`, `--image` and `--disk-gb`. Supply
+   the authorized limits, exact GPU, digest-pinned image, and container disk in GB.
+   Round up the noncompute hourly ceiling to cover disk, taxes and other charges.
+   Every Pod read checks its compute price plus this ceiling and verifies the approved shape.
+   Use an immediate-admission Secure Cloud Pod with container disk and no volume mounts. Queued creates and separately
    billed persistent resources require different lifecycle controls.
 2. Once the independent service has successfully read the account inventory, `binding`
    emits a one-use Pod name, environment marker and absolute Unix cutoff. Pass the

@@ -12,6 +12,7 @@ import sqlite3
 import sys
 import time
 from collections.abc import Callable
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode
@@ -22,7 +23,8 @@ MARKER = "OPENTOUR_RENTAL_REF"
 SCHEMA = """CREATE TABLE IF NOT EXISTS rental (
     slot INTEGER PRIMARY KEY CHECK(slot = 1), marker TEXT NOT NULL, deadline INTEGER NOT NULL,
     seen INTEGER NOT NULL, heartbeat INTEGER, identity TEXT, pod TEXT, claimed INTEGER DEFAULT 0,
-    gone INTEGER DEFAULT 0
+    gone INTEGER DEFAULT 0, cap INTEGER NOT NULL, hourly INTEGER NOT NULL,
+    overhead INTEGER NOT NULL, gpu TEXT NOT NULL, image TEXT NOT NULL, disk INTEGER NOT NULL
 )"""
 
 
@@ -37,15 +39,66 @@ def connect(directory: Path) -> sqlite3.Connection:
     return db
 
 
-def arm(db: sqlite3.Connection, now: int, cents: int, hourly: int, seconds: int) -> None:
-    if min(cents, hourly, seconds) <= 0:
-        raise ValueError("cap, all-inclusive hourly ceiling and duration must be positive")
+def arm(
+    db: sqlite3.Connection,
+    now: int,
+    cents: int,
+    hourly: int,
+    seconds: int,
+    *,
+    overhead: int,
+    gpu: str,
+    image: str,
+    disk: int,
+) -> None:
+    if min(cents, hourly, seconds, disk) <= 0 or not 0 <= overhead < hourly:
+        raise ValueError("invalid cap, duration, disk or quoted non-compute overhead")
+    if not gpu.strip() or not re.fullmatch(r"[^\s@]+@sha256:[0-9a-f]{64}", image):
+        raise ValueError("exact GPU and digest-pinned image required")
     window = min(seconds, cents * 3600 // hourly)
     if window <= MARGIN:
         raise ValueError("budget does not cover the cutoff margin")
     db.execute(
-        "INSERT INTO rental (slot,marker,deadline,seen) VALUES (1,?,?,?)",
-        (secrets.token_hex(16), now + window - MARGIN, now),
+        """INSERT INTO rental
+           (slot,marker,deadline,seen,cap,hourly,overhead,gpu,image,disk)
+           VALUES (1,?,?,?,?,?,?,?,?,?)""",
+        (
+            secrets.token_hex(16),
+            now + window - MARGIN,
+            now,
+            cents,
+            hourly,
+            overhead,
+            gpu,
+            image,
+            disk,
+        ),
+    )
+
+
+def within_quote(pod: dict[str, Any], row: sqlite3.Row) -> bool:
+    # The provider quotes compute in USD/hour. The approved overhead covers all other charges
+    # on exactly the quoted local disk. An external volume would outlive deletion.
+    try:
+        cost = Decimal(str(pod.get("cost")))
+        if not cost.is_finite() or cost < 0 or cost * 100 + row["overhead"] > row["hourly"]:
+            return False
+    except InvalidOperation:
+        return False
+    gpu, mounts = pod.get("gpu"), pod.get("mounts")
+    return (
+        pod.get("cloud") == "SECURE"
+        and pod.get("locked") is False
+        and pod.get("image") == row["image"]
+        and type(pod.get("disk")) is int
+        and pod["disk"] == row["disk"]
+        and isinstance(gpu, dict)
+        and gpu.get("id") == row["gpu"]
+        and type(gpu.get("count")) is int
+        and gpu["count"] == 1
+        and isinstance(mounts, dict)
+        and set(mounts) <= {"network"}
+        and mounts.get("network", []) == []
     )
 
 
@@ -57,7 +110,7 @@ def metadata(pod: Any, marker: str) -> bool:
     )
 
 
-def discover(request: Request, marker: str) -> str | None:
+def discover(request: Request, marker: str, *, bound: str | None = None) -> str | None:
     ids: set[str] = set()
     cursors: set[str] = set()
     params = {"limit": "100"}
@@ -68,7 +121,7 @@ def discover(request: Request, marker: str) -> str | None:
         if not isinstance(response["pods"], list):
             raise ValueError("invalid inventory")
         for pod in response["pods"]:
-            if metadata(pod, marker):
+            if pod.get("id") == bound and bound is not None or metadata(pod, marker):
                 if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", pod["id"]):
                     raise ValueError("invalid Pod id")
                 ids.add(pod["id"])
@@ -105,12 +158,15 @@ def tick(db: sqlite3.Connection, now: int, identity: str, request: Request) -> s
     path = "/v2/pods/" + pod
     status, body = request("GET", path)
     if status == 404:
-        if discover(request, row["marker"]) is not None:
+        if discover(request, row["marker"], bound=pod) is not None:
             raise RuntimeError("provider lookup and inventory disagree")
         db.execute("UPDATE rental SET gone=1")
         return "termination confirmed; continuing to watch the bound id"
     if status != 200 or body.get("id") != pod:
         raise RuntimeError(f"unverified bound Pod (HTTP {status})")
+    if not within_quote(body, row):
+        deadline = min(now, deadline)
+        db.execute("UPDATE rental SET deadline=?", (deadline,))
     if now < deadline and not row["gone"]:
         return "monitoring bound Pod"
     status, _ = request("DELETE", path)
@@ -123,8 +179,13 @@ def tick(db: sqlite3.Connection, now: int, identity: str, request: Request) -> s
 def binding(db: sqlite3.Connection, now: int) -> dict[str, Any]:
     row = db.execute("SELECT * FROM rental").fetchone()
     if (
-        not row or row["gone"] or row["pod"] or row["claimed"] or row["heartbeat"] is None
-        or not 0 <= now - row["heartbeat"] <= 30 or now >= row["deadline"]
+        not row
+        or row["gone"]
+        or row["pod"]
+        or row["claimed"]
+        or row["heartbeat"] is None
+        or not 0 <= now - row["heartbeat"] <= 30
+        or now >= row["deadline"]
     ):
         raise RuntimeError("cutoff unavailable for a new admission")
     # Persist the claim before emitting the binding. An uncertain create is never submitted twice.
@@ -136,7 +197,14 @@ def binding(db: sqlite3.Connection, now: int) -> dict[str, Any]:
     if claimed.rowcount != 1:
         raise RuntimeError("rental already claimed or watcher unavailable")
     marker = row["marker"]
-    return {"name": "eve-" + marker, "env": {MARKER: marker}, "deadline": row["deadline"]}
+    return {
+        "name": "eve-" + marker,
+        "env": {MARKER: marker},
+        "deadline": row["deadline"],
+        "expected_image": row["image"],
+        "expected_gpu": row["gpu"],
+        "expected_disk": row["disk"],
+    }
 
 
 class Provider:
@@ -166,13 +234,27 @@ def main() -> None:
     setup.add_argument("--cap-cents", type=int, required=True)
     setup.add_argument("--all-in-cents-per-hour", type=int, required=True)
     setup.add_argument("--max-seconds", type=int, required=True)
+    setup.add_argument("--noncompute-cents-per-hour", type=int, required=True)
+    setup.add_argument("--gpu", required=True)
+    setup.add_argument("--image", required=True)
+    setup.add_argument("--disk-gb", type=int, required=True)
     commands.add_parser("binding")
     commands.add_parser("watch")
     args = parser.parse_args()
     with contextlib.closing(connect(args.state)) as db:
         now = int(time.time())
         if args.command == "arm":
-            arm(db, now, args.cap_cents, args.all_in_cents_per_hour, args.max_seconds)
+            arm(
+                db,
+                now,
+                args.cap_cents,
+                args.all_in_cents_per_hour,
+                args.max_seconds,
+                overhead=args.noncompute_cents_per_hour,
+                gpu=args.gpu,
+                image=args.image,
+                disk=args.disk_gb,
+            )
             print("Window recorded. Waiting for the independent watcher's provider preflight.")
         elif args.command == "binding":
             print(json.dumps(binding(db, now)))
