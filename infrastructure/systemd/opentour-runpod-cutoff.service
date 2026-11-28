@@ -1,0 +1,23 @@
+[Unit]
+Description=Independent cutoff for an authorized Runpod rental
+After=network-online.target time-sync.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=opentour-cutoff
+Group=opentour-cutoff
+StateDirectory=opentour-runpod-cutoff
+StateDirectoryMode=0700
+UMask=0077
+LoadCredential=runpod-authorization:/etc/opentour/runpod-cutoff.key
+ExecStart=/usr/bin/python3 /opt/opentour/runpod_cutoff.py --state /var/lib/opentour-runpod-cutoff watch
+Restart=always
+RestartSec=5s
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target
