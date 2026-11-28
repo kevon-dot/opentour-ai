@@ -187,6 +187,7 @@ def runtime_ready(digests: dict[str, str]) -> bool:
         return False
     try:
         checked: set[Path] = set()
+        vendor_entries: set[Path] = set()
         trusted_parents(archive, checked)
         trusted(archive)
         with archive.open("rb") as source:
@@ -199,6 +200,7 @@ def runtime_ready(digests: dict[str, str]) -> bool:
             with tarfile.open(fileobj=source, mode="r|gz") as vendor:
                 for member in vendor:
                     dst = PREFIX / member.name
+                    vendor_entries.add(dst)
                     trusted_parents(dst, checked)
                     if member.isdir():
                         trusted(dst, directory=True)
@@ -212,6 +214,11 @@ def runtime_ready(digests: dict[str, str]) -> bool:
                             return False
                     else:
                         return False
+        # Existing files outside the archive can also reach the service's Python import path.
+        # Only the pinned archive may introduce symlinks. Extra data must remain root-owned.
+        for dst in (PREFIX / "python").rglob("*"):
+            if dst not in vendor_entries:
+                trusted(dst, directory=dst.is_dir())
         return True
     except (OSError, Hold, tarfile.TarError):
         return False

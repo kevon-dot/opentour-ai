@@ -207,7 +207,10 @@ def test_runtime_requires_vendor_archive_and_installed_bytes(tmp_path, monkeypat
 
     def trusted(path, *, directory=False):
         if path.is_relative_to(root):
-            launcher.require(not path.lstat().st_mode & 0o022, "insecure fixture")
+            launcher.require(
+                not path.is_symlink() and not path.lstat().st_mode & 0o022,
+                "insecure fixture",
+            )
 
     monkeypatch.setattr(launcher, "trusted", trusted)
     assert launcher.runtime_ready({launcher.platform.machine(): expected})
@@ -215,6 +218,19 @@ def test_runtime_requires_vendor_archive_and_installed_bytes(tmp_path, monkeypat
     python.parent.chmod(0o777)
     assert not launcher.runtime_ready({launcher.platform.machine(): expected})
     python.parent.chmod(0o755)
+    extra = root / "python/lib/generated-neutral.txt"
+    extra.parent.mkdir()
+    extra.touch(mode=0o644)
+    assert launcher.runtime_ready({launcher.platform.machine(): expected})
+    extra.chmod(0o666)
+    assert not launcher.runtime_ready({launcher.platform.machine(): expected})
+    extra.unlink()
+    extra.symlink_to(package)
+    assert not launcher.runtime_ready({launcher.platform.machine(): expected})
+    extra.unlink()
+    extra.parent.chmod(0o777)
+    assert not launcher.runtime_ready({launcher.platform.machine(): expected})
+    extra.parent.chmod(0o755)
     python.write_bytes(b"changed runtime")
     assert not launcher.runtime_ready({launcher.platform.machine(): expected})
 
