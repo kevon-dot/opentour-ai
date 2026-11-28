@@ -97,8 +97,9 @@ def within_quote(pod: dict[str, Any], row: sqlite3.Row) -> bool:
         and type(gpu.get("count")) is int
         and gpu["count"] == 1
         and isinstance(mounts, dict)
-        and set(mounts) <= {"network"}
+        and set(mounts) <= {"network", "global"}
         and mounts.get("network", []) == []
+        and mounts.get("global", []) == []
     )
 
 

@@ -176,6 +176,20 @@ class CutoffTest(unittest.TestCase):
             self.poll(1410)
         self.assertFalse(self.db.execute("SELECT gone FROM rental").fetchone()[0])
 
+    def test_empty_mount_arrays_allow_approved_pod(self) -> None:
+        self.admit(self.claim())
+        empty_mounts: tuple[dict[str, list[object]], ...] = (
+            {},
+            {"network": []},
+            {"global": []},
+            {"global": [], "network": []},
+        )
+        for mounts in empty_mounts:
+            with self.subTest(mounts=mounts):
+                self.api.details["fixture-pod"]["mounts"] = mounts
+                self.assertIn("monitoring", self.poll(1001))
+        self.assertEqual(self.api.deleted, [])
+
     def test_rejects_excessive_compute_or_shape_changes_on_every_observation(self) -> None:
         self.admit(self.claim())
         self.assertIn("monitoring", self.poll(1001))
@@ -190,6 +204,7 @@ class CutoffTest(unittest.TestCase):
             {"image": "other"},
             {"disk": 500},
             {"mounts": {"network": [{"id": "other"}]}},
+            {"mounts": {"global": [{"id": "other"}]}},
             {"mounts": {"persistent": {"size": 10}}},
             {"locked": True},
             {"cloud": "COMMUNITY"},
