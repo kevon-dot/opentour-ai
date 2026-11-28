@@ -1,5 +1,30 @@
 # Install a customer-owned managed worker and health endpoint
 
+## One-command EVE controller
+
+Give the operator the versioned executable named `opentour-pilot` and its independently reviewed SHA-256. The release engineer builds it from the independently pinned Slack worker ZIP. Run the builder from the reviewed bootstrap checkout with an unused output path.
+
+```sh
+python3 services/cell-runtime/integrations/worker-host/build_launcher.py opentour-slack.zip \
+  --sha256 "$APPROVED_WORKER_ZIP_SHA256" --output ./opentour-pilot
+```
+
+On the approved Linux controller, verify the executable digest separately before running it as the installer. Its interpreter is the host's `/usr/bin/python3` (3.9 or newer). Its persistent services use the pinned, offline CPython 3.12.16. Stage the matching Linux distribution from `tools/toolchain.json` as `/opt/opentour/python-runtime.tgz` and unpack its `python/` tree under `/opt/opentour`. The archive and tree are root-owned. Remove group and other write access from files and directories. The launcher checks the distribution SHA-256 and the installed vendor contents before activation. Start with the following command.
+
+```sh
+./opentour-pilot start
+```
+
+The executable verifies the embedded ZIP, its complete file inventory and its release identity. It stages a root-owned, content-addressed copy under `/opt/opentour/pilot-releases`. The first run prints the owner of each missing prerequisite and exits 2 while the worker is held. `doctor` repeats the checks. `version` prints the launcher digest and worker source commit. `install` stages code for the custodians without starting a service.
+
+The named workspace admin connects the existing private app using the shipped [Slack setup guide](../slack/README.md). Its worker config is `/var/lib/opentour-worker/slack.json`. The approved secret store supplies the normal Socket Mode tokens to the existing Slack process. Keep those tokens out of the installation record. Privately record the existing systemd unit name on one line in the root-owned file `/etc/opentour-worker/slack-unit`. That unit must run the pinned worker interpreter and this **versioned** release's `opentour-slack.pyz slack /var/lib/opentour-worker/slack.json` as `opentour-worker`. The launcher checks the named unit's executable, file and arguments. The workspace admin opens the approved Slack App Home for guided setup and confirms the private heartbeat. Provisioning a persistent Slack credential service requires the custodian's approved mechanism.
+
+Stage the separately owned health identity, worker volume, runtime, site environment, source/correction grants and engagement ledger using the host instructions below. The source and engagement custodians supply the signed discovery scope, current native mandate, reviewer enrollment and sealed live grant with `engagement_ledger_required: true`. The service-identity preflight uses the installed native guards. A worker build reporting `platform_root_pin_bundled: false` requires a new release from the platform custodian.
+
+Re-running `start` reconnects the same release and starts the packaged cycle under its existing sandbox. The cycle's durable state remains on the worker volume. Conflicting units or a different active release require an explicit operator handoff. `./opentour-pilot uninstall` removes the exact managed release and its owned cycle unit. The private volume, anti-rollback state, interpreter, manual units and externally managed Slack service stay with their custodians. Stop the external Slack service before removing the code it is executing.
+
+Capture the first private Slack heartbeat, source/correction connectivity, GPU topology and enforced cutoff, callback and independent destination readback in the installation handoff. An active systemd process only establishes service startup. The reference CPU model checks below use separate evidence.
+
 The host custodian owns the approved Linux machine, private volume, source grant, pseudonymous site ID, credential, DNS, TLS and route. The installer verifies the release, sets up the two service identities and records the installation measurements. Record both operators by name in the customer's private installation record. Record only the pseudonymous site, release/source SHA, connector revision, configuration revision, outcome and duration in a shared receipt.
 
 1. With Python 3.12.16 installed at /opt/opentour/python/bin/python3, verify the candidate ZIP SHA-256 against the independently supplied digest. Extract into a fresh root-owned directory under /opt/opentour/releases. Run `sha256sum -c SHA256SUMS` there and check PROVENANCE.json. Point /opt/opentour/current to this exact directory. Only the installer can change releases or this link.
