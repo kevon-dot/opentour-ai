@@ -318,3 +318,39 @@ def test_expiry_does_not_free_the_gpu_while_the_real_worker_lease_is_held(tmp_pa
     host.tick()
     assert ex.get("one")["state"] == "expired"
     assert ex.admit("two", next_spec, actor="owner", decision_key="second")["state"] == "queued"
+
+
+def test_completed_candidate_receipt_survives_reopen_and_legacy_rows_stay_unbound(tmp_path):
+    path = tmp_path.resolve() / "exchange"
+    ex = Exchange(path)
+    now = int(time.time())
+    spec = {
+        "reviewer": "owner",
+        "reservation_ref": "one",
+        "starts_at": now - 1,
+        "deadline": now + 300,
+        "steps": 8,
+    }
+    initial = ex.admit("one", spec, actor="owner", decision_key="generated-click")
+    proof = "a" * 64
+    with pytest.raises(ValueError, match="receipt_required"):
+        ex.observe(initial, "completed", step=8, trainer_id="trainer")
+    with pytest.raises(ValueError, match="receipt_required"):
+        ex.observe(
+            initial, "completed", step=7, trainer_id="trainer", candidate_manifest_sha256=proof
+        )
+    with pytest.raises(ValueError, match="requires_completion"):
+        ex.observe(initial, "running", candidate_manifest_sha256=proof)
+    ex.observe(initial, "completed", step=8, trainer_id="trainer", candidate_manifest_sha256=proof)
+    reopened = Exchange(path)
+    completed = reopened.get("one")
+    assert completed["candidate_manifest_sha256"] == proof
+    reopened.observe(
+        completed, "completed", step=8, trainer_id="trainer", candidate_manifest_sha256="b" * 64
+    )
+    assert reopened.get("one")["candidate_manifest_sha256"] == proof
+    # An upgrade must not invent proof for earlier completed jobs.
+    with reopened.transaction() as db:
+        db.execute("ALTER TABLE eve_jobs DROP COLUMN candidate_manifest_sha256")
+    migrated = Exchange(path).get("one")
+    assert migrated["state"] == "completed" and migrated["candidate_manifest_sha256"] is None

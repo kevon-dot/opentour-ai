@@ -42,6 +42,11 @@ LORA_RANK = 16
 LORA_ALPHA = 32
 LEARNING_RATE = 2e-4
 SEED = 42
+# The first workflow tests this fixed prompt-only repair before attributing a gain to tuning.
+GROUNDING_REPAIR = (
+    "Use only facts directly supported by the supplied evidence. "
+    "If the requested information is unavailable, say so."
+)
 
 
 def digest(value: Any) -> str:
@@ -458,6 +463,11 @@ def train(
             "run_id": saved["run_id"],
             "runtime": versions,
         }
+        permit = saved["settings"].get("worker_permit")
+        if permit:
+            manifest.update(
+                reservation_ref=permit["reservation_ref"], reservation_digest=permit["spec_digest"]
+            )
         (candidate / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
         for name in (*ADAPTER_FILES, "manifest.json"):
             with (candidate / name).open("rb") as handle:
@@ -480,47 +490,101 @@ def publish_candidate(candidate: Path, output: Path) -> None:
     sync_directory(output.parent)
 
 
-def replay(args: argparse.Namespace) -> None:
-    peft = importlib.import_module("peft")
+def replay_inputs(rows: Any) -> dict[str, list[dict[str, str]]]:
+    if not isinstance(rows, list) or not 1 <= len(rows) <= 128:
+        raise ValueError("invalid_replay_dataset")
+    prompts = {}
+    for row in rows:
+        if not isinstance(row, dict) or set(row) != {"case_ref", "messages"}:
+            raise ValueError("expected_unlabeled_replay_input")
+        case = row["case_ref"]
+        if not isinstance(case, str) or not case.strip() or case in prompts:
+            raise ValueError("invalid_or_duplicate_replay_case")
+        prompts[case] = validate_messages(row["messages"])
+    return prompts
 
-    torch = runtime()
+
+def replay(args: argparse.Namespace) -> None:
+    membership_path = getattr(args, "protected_membership", None)
+    expected_sha = getattr(args, "candidate_manifest_sha256", None)
+    paired = membership_path is not None
+    if paired != (expected_sha is not None):
+        raise ValueError("paired_replay_requires_pinned_candidate")
+    # Verify the frozen questions and candidate before allocating model memory.
+    baseline_inputs = replay_inputs(read_file(args.inputs))
+    manifest = read_file(args.adapter / "manifest.json", expected_sha)
+    simple_inputs = {}
+    if paired:
+        if not re.fullmatch(
+            r"[a-f0-9]{64}", str(manifest.get("reservation_digest", ""))
+        ) or not manifest.get("reservation_ref"):
+            raise ValueError("installed_eve_candidate_receipt_required")
+        membership = read_file(membership_path)
+        if digest(membership) != manifest["protected_membership_digest"]:
+            raise ValueError("wrong_eve_protected_membership")
+        # The rehearsal's frozen exporter writes the case ids and prompt hashes in case order.
+        if (
+            len(membership["case_refs"]) != len(baseline_inputs)
+            or len(set(membership["case_refs"])) != len(baseline_inputs)
+            or dict(zip(membership["case_refs"], membership["prompt_digests"], strict=True))
+            != {case: digest(messages) for case, messages in baseline_inputs.items()}
+        ):
+            raise ValueError("wrong_eve_protected_prompts")
+        for case, messages in baseline_inputs.items():
+            system = messages[0]["content"] + "\n" if messages[0]["role"] == "system" else ""
+            simple_inputs[case] = [
+                dict(role="system", content=system + GROUNDING_REPAIR),
+                messages[-1],
+            ]
     base_hashes = verify_base(args.model_dir)
-    manifest = read_file(args.adapter / "manifest.json")
     if manifest["base_revision"] != BASE_REVISION or manifest["base_files"] != base_hashes:
         raise ValueError("adapter_base_or_tokenizer_mismatch")
     if manifest["adapter_files"] != file_hashes(args.adapter, ADAPTER_FILES):
         raise ValueError("adapter_digest_mismatch")
+    torch = runtime()
+    peft = importlib.import_module("peft")
     model, tokenizer = load_model(torch, args.model_dir)
     model = peft.PeftModel.from_pretrained(model, args.adapter, is_trainable=False)
     model.eval()
     device = model.get_input_embeddings().weight.device
-    results = []
-    case_refs = set()
-    rows = read_file(args.inputs)
-    if not isinstance(rows, list) or not 1 <= len(rows) <= 128:
-        raise ValueError("invalid_replay_dataset")
-    for row in rows:
-        if not isinstance(row, dict) or set(row) != {"case_ref", "messages"}:
-            raise ValueError("expected_unlabeled_replay_input")
-        case_ref = row["case_ref"]
-        if not isinstance(case_ref, str) or not case_ref.strip() or case_ref in case_refs:
-            raise ValueError("invalid_or_duplicate_replay_case")
-        case_refs.add(case_ref)
-        tokens = encode(tokenizer, validate_messages(row["messages"]), generation=True)
+
+    def inputs(messages: list[dict[str, str]]) -> Any:
+        tokens = encode(tokenizer, messages, generation=True)
         if not tokens or len(tokens) + args.max_new_tokens > MAX_TOKENS:
             raise ValueError("replay_input_exceeds_context")
-        input_ids = torch.tensor([tokens], dtype=torch.long, device=device)
+        return torch.tensor([tokens], dtype=torch.long, device=device)
+
+    results = []
+    for case, messages in baseline_inputs.items():
+        baseline_ids = inputs(messages)
+        repair_ids = inputs(simple_inputs[case]) if paired else baseline_ids
         with torch.inference_mode():
             with model.disable_adapter():
-                baseline = generate(model, tokenizer, input_ids, args.max_new_tokens)
-            candidate = generate(model, tokenizer, input_ids, args.max_new_tokens)
-        results.append({"case_ref": row["case_ref"], "baseline": baseline, "candidate": candidate})
+                baseline = generate(model, tokenizer, baseline_ids, args.max_new_tokens)
+                prediction = {"case_ref": case, "baseline": baseline}
+                if paired:
+                    prediction["simple_repair"] = generate(
+                        model, tokenizer, repair_ids, args.max_new_tokens
+                    )
+            prediction["candidate"] = generate(model, tokenizer, repair_ids, args.max_new_tokens)
+        results.append(prediction)
     payload = {
         "base_revision": BASE_REVISION,
         "adapter_files": manifest["adapter_files"],
         "max_new_tokens": args.max_new_tokens,
         "predictions": results,
     }
+    if paired:
+        payload.update(
+            candidate_manifest_sha256=expected_sha,
+            reservation_ref=manifest["reservation_ref"],
+            reservation_digest=manifest["reservation_digest"],
+            trainer_id=manifest["run_id"],
+            protected_membership_digest=manifest["protected_membership_digest"],
+            prompt_repair_digest=digest(GROUNDING_REPAIR),
+            baseline_inputs_digest=digest(baseline_inputs),
+            simple_inputs_digest=digest(simple_inputs),
+        )
     with open(args.output, "x", encoding="utf-8", opener=private_open) as handle:
         json.dump(payload, handle, ensure_ascii=False, indent=2)
         handle.write("\n")
@@ -579,6 +643,14 @@ def main() -> None:
         replay_cli.add_argument(f"--{name}", required=True, type=Path)
     replay_cli.add_argument(
         "--max-new-tokens", type=int, choices=range(1, 513), default=128, metavar="N"
+    )
+    replay_cli.add_argument(
+        "--protected-membership",
+        type=Path,
+        help="Verify the frozen cases and run the fixed grounding repair and tuned comparison",
+    )
+    replay_cli.add_argument(
+        "--candidate-manifest-sha256", help="Digest from the installed completed job receipt"
     )
     replay_cli.set_defaults(run=replay)
     args = parser.parse_args()

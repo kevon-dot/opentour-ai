@@ -15,7 +15,6 @@ from unittest.mock import patch
 from opentour_cell.pilot.eve_exchange import Exchange, digest
 from opentour_training.training.eve_host import TrainerHost
 from opentour_training.training.eve_run import Run
-from opentour_training.training.eve_sft import BASE_REVISION
 from prepare_eve_rehearsal import write_group
 from qualify_eve_resume_cpu import fixture_process, make_base
 
@@ -85,7 +84,7 @@ def qualify(root: Path, image_id: str) -> dict:
         "steps": 8,
         "max_rows": 100,
         "image_id": image_id,
-        "model_revision": BASE_REVISION,
+        "model_revision": "generated-tiny-mistral-cpu",
         "development_sha256": stage("development.json"),
         "protected_sha256": stage("protected-membership.json"),
     }
@@ -133,6 +132,40 @@ def qualify(root: Path, image_id: str) -> dict:
         assert run.control("status")["resumed_from_step"] == step
         adapter = work / job["run_ref"] / "candidate" / "adapter_model.safetensors"
         assert adapter.is_file() and completed["active_seconds"] >= paused["active_seconds"]
+        output = root / "private-replayed-cases.json"
+        receipt_sha = completed["candidate_manifest_sha256"]
+        assert (
+            receipt_sha
+            == hashlib.sha256((adapter.parent / "manifest.json").read_bytes()).hexdigest()
+        )
+        replay = spawn(
+            [
+                "replay",
+                "--model-dir",
+                str(root / "base"),
+                "--adapter",
+                str(adapter.parent),
+                "--inputs",
+                str(root / "fixtures" / "held-out-inputs.json"),
+                "--output",
+                str(output),
+                "--protected-membership",
+                str(root / "fixtures" / "protected-membership.json"),
+                "--candidate-manifest-sha256",
+                receipt_sha,
+                "--max-new-tokens",
+                "4",
+            ]
+        )
+        assert replay.wait(timeout=120) == 0
+        packet = json.loads(output.read_text())
+        assert packet["candidate_manifest_sha256"] == receipt_sha
+        assert packet["reservation_digest"] == job["spec_digest"]
+        assert len(packet["predictions"]) == 4
+        assert all(
+            set(p) == {"case_ref", "baseline", "simple_repair", "candidate"}
+            for p in packet["predictions"]
+        )
         stopref = "fixture-stop"
         second = admit(stopref)
         active = wait(
@@ -142,7 +175,7 @@ def qualify(root: Path, image_id: str) -> dict:
         stopped = wait(stopref, lambda r: r["state"] == "stopped")
         assert 1 <= stopped["completed_steps"] < 8
         assert not (work / second["run_ref"] / "candidate").exists()
-        assert len(children) == 3
+        assert len(children) == 4
         return {
             "fixture": "generated tiny Mistral on CPU, real optimizer and packaged worker exchange",
             "image_config_id": image_id,
@@ -154,7 +187,9 @@ def qualify(root: Path, image_id: str) -> dict:
             "active_seconds": completed["active_seconds"],
             "stopped_step": stopped["completed_steps"],
             "stopped_candidate_exists": False,
-            "optimizer_processes": len(children),
+            "optimizer_processes": len(children) - 1,
+            "fresh_process_paired_replay_cases": len(packet["predictions"]),
+            "candidate_manifest_sha256": receipt_sha,
             "adapter_sha256": hashlib.sha256(adapter.read_bytes()).hexdigest(),
         }
     finally:
@@ -176,6 +211,9 @@ if __name__ == "__main__":
         parser.add_argument("--image-id", required=True)
         args = parser.parse_args()
         with tempfile.TemporaryDirectory() as temporary:
-            receipt = qualify(Path(temporary).resolve(), args.image_id)
+            with patch(
+                "opentour_training.training.eve_host.BASE_REVISION", "generated-tiny-mistral-cpu"
+            ):
+                receipt = qualify(Path(temporary).resolve(), args.image_id)
         args.receipt.write_text(json.dumps(receipt, indent=2) + "\n")
         print(json.dumps(receipt))
