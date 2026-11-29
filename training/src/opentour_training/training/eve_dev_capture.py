@@ -236,6 +236,28 @@ def _publish(path: Path, data: bytes) -> None:
         os.close(fd)
 
 
+def _read_only(path: Path) -> bool:
+    return bool(os.statvfs(path).f_flag & os.ST_RDONLY)
+
+
+def _model_files(directory: Path) -> dict[str, str]:
+    # An enclosing read-only mount can contain writable file bind mounts. Test every
+    # loader-visible path. The isolated process must have no mount administration privileges.
+    _need(
+        directory.is_absolute()
+        and directory.resolve(strict=True) == directory
+        and _read_only(directory),
+        "capture_read_only_model_required",
+    )
+    entries = list(directory.iterdir())
+    _need({p.name for p in entries} == set(eve.MODEL_FILES), "capture_model_inventory")
+    _need(
+        all(stat.S_ISREG(p.lstat().st_mode) and _read_only(p) for p in entries),
+        "capture_read_only_model_required",
+    )
+    return eve.verify_base(directory)
+
+
 def capture(request_path: Path, expected: str, model_dir: Path, output: Path) -> str:
     _need(re.fullmatch(r"[0-9a-f]{64}", expected), "capture_request_digest_required")
     request = eve.read_file(request_path, expected)
@@ -259,10 +281,7 @@ def capture(request_path: Path, expected: str, model_dir: Path, output: Path) ->
         check_receipt(request, expected, prior)
         return str(prior["capture_digest"])
     _need(not os.path.lexists(output), "capture_output_exists")
-    # Transformers also discovers optional adapter/tokenizer files. Give it only the six
-    # reviewed files on the operator's read-only mount.
-    _need({p.name for p in model_dir.iterdir()} == set(eve.MODEL_FILES), "capture_model_inventory")
-    hashes = eve.verify_base(model_dir)
+    hashes = _model_files(model_dir)
     torch = eve.runtime()
     _publish(marker, intent)
     model, tokenizer = eve.load_model(torch, model_dir)
@@ -289,6 +308,7 @@ def capture(request_path: Path, expected: str, model_dir: Path, output: Path) ->
                         "raw_response": raw,
                     }
                 )
+    _need(_model_files(model_dir) == hashes, "capture_model_changed")
     receipt = {
         "version": VERSION,
         "request_sha256": expected,

@@ -189,12 +189,25 @@ def inference(monkeypatch):
     runtime = SimpleNamespace(
         inference_mode=nullcontext, long=int, tensor=lambda values, **kwargs: Tensor(values[0])
     )
+    # Use generated pins and a simulated read-only mount; real file hashing and generation calls.
+    monkeypatch.setattr(capture, "_read_only", lambda _: True)
     monkeypatch.setattr(
-        eve, "verify_base", lambda _: {"model.safetensors": eve.BASE_SHA256, **eve.COMPANION_SHA256}
+        eve, "BASE_SHA256", hashlib.sha256(_model_bytes("model.safetensors")).hexdigest()
+    )
+    monkeypatch.setattr(
+        eve,
+        "COMPANION_SHA256",
+        {name: hashlib.sha256(_model_bytes(name)).hexdigest() for name in eve.COMPANION_SHA256},
     )
     monkeypatch.setattr(eve, "runtime", lambda: runtime)
     monkeypatch.setattr(eve, "load_model", lambda *_: (Model(), tokenizer))
     return calls
+
+
+def _model_bytes(name):
+    if name == "config.json":
+        return b'{"architectures":["MistralForCausalLM"]}'
+    return ("generated test file " + name).encode()
 
 
 def inputs(tmp_path, site):
@@ -206,7 +219,7 @@ def inputs(tmp_path, site):
     weights = private / "weights"
     weights.mkdir()
     for name in eve.MODEL_FILES:
-        (weights / name).touch()
+        (weights / name).write_bytes(_model_bytes(name))
     return source, hashlib.sha256(data).hexdigest(), weights, output
 
 
@@ -379,6 +392,10 @@ def test_changed_or_unobserved_comparisons_hold(tmp_path, site, inference, chang
 
 def test_no_weights_no_capture_and_uncertain_attempt_never_reruns(tmp_path, site, monkeypatch):
     args = inputs(tmp_path, site)
+    # This is a genuinely writable filesystem; enforce the mount at the entry point.
+    with pytest.raises(ValueError, match="read_only_model_required"):
+        capture.capture(*args)
+    monkeypatch.setattr(capture, "_read_only", lambda _: True)
     with pytest.raises((OSError, ValueError)):
         capture.capture(*args)
     assert not args[-1].exists()
@@ -428,3 +445,38 @@ def test_unregistered_loader_files_hold_before_model_deserialization(tmp_path, s
     with pytest.raises(ValueError, match="model_inventory"):
         capture.capture(*args)
     assert not args[-1].exists() and not inference
+
+
+@pytest.mark.parametrize("change", ["weights", "tokenizer", "adapter", "writable_submount"])
+def test_model_drift_during_load_has_no_terminal_receipt(
+    tmp_path, site, inference, monkeypatch, change
+):
+    args = inputs(tmp_path, site)
+    original_load = eve.load_model
+
+    def load(*pos):
+        if change == "writable_submount":
+            monkeypatch.setattr(capture, "_read_only", lambda p: p.name != "tokenizer.json")
+        else:
+            name = {
+                "weights": "model.safetensors",
+                "tokenizer": "tokenizer.json",
+                "adapter": "adapter_config.json",
+            }[change]
+            (args[2] / name).write_bytes(b"changed-at-load")
+        return original_load(*pos)
+
+    monkeypatch.setattr(eve, "load_model", load)
+    with pytest.raises(ValueError):
+        capture.capture(*args)
+    assert not args[-1].exists() and args[-1].with_name("outputs.attempt").is_file()
+    with pytest.raises(ValueError, match="unconfirmed"):
+        capture.capture(*args)
+
+
+def test_individually_writable_file_mount_holds_before_load(tmp_path, site, inference, monkeypatch):
+    args = inputs(tmp_path, site)
+    monkeypatch.setattr(capture, "_read_only", lambda p: p.name != "chat_template.jinja")
+    with pytest.raises(ValueError, match="read_only_model_required"):
+        capture.capture(*args)
+    assert not inference and not args[-1].exists()
