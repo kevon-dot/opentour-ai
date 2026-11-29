@@ -228,12 +228,11 @@ class Exchange:
         seconds: int | None = None,
         trainer_id: str | None = None,
         candidate_manifest_sha256: str | None = None,
-    ) -> None:
+    ) -> bool:
+        """Acknowledge current trainer state and monotone measurements in one transaction."""
         if state == "completed":
             if (
-                step != row["total_steps"]
-                or not trainer_id
-                or (row["trainer_id"] is not None and trainer_id != row["trainer_id"])
+                not trainer_id
                 or not isinstance(candidate_manifest_sha256, str)
                 or not re.fullmatch(r"[a-f0-9]{64}", candidate_manifest_sha256)
             ):
@@ -251,13 +250,46 @@ class Exchange:
         }:
             raise ValueError("unknown_eve_state")
         with self.transaction() as db:
+            current = self._row(db, row["reservation_ref"])
+            if current is None or any(
+                current[field] != row.get(field) for field in ("run_ref", "spec_digest", "version")
+            ):
+                return False
+            if state == "completed" and step != current["total_steps"]:
+                raise ValueError("eve_candidate_receipt_required")
+            if trainer_id is not None and current["trainer_id"] not in {None, trainer_id}:
+                return False
+            if current["candidate_manifest_sha256"] not in {None, candidate_manifest_sha256}:
+                return False
+            measurements = (
+                (step, current["completed_steps"]),
+                (checkpoint, current["checkpoint_step"]),
+                (seconds, current["active_seconds"]),
+            )
+            if any(
+                value is not None and (type(value) is not int or value < (previous or 0))
+                for value, previous in measurements
+            ):
+                return False
+            completed = step if step is not None else current["completed_steps"] or 0
+            if completed > current["total_steps"] or (
+                checkpoint is not None and checkpoint > completed
+            ):
+                return False
+            if current["state"] in TERMINAL - {"held"}:
+                return (
+                    state == current["state"]
+                    and requested == current["requested"]
+                    and candidate_manifest_sha256 == current["candidate_manifest_sha256"]
+                    and (trainer_id is None or trainer_id == current["trainer_id"])
+                    and all(value is None or value == previous for value, previous in measurements)
+                )
             db.execute(
                 """UPDATE eve_jobs SET state=?,version=version+(state!=?),requested=?,
                    completed_steps=coalesce(?,completed_steps),checkpoint_step=coalesce(?,checkpoint_step),
                    active_seconds=coalesce(?,active_seconds),trainer_id=coalesce(?,trainer_id),
                    candidate_manifest_sha256=coalesce(?,candidate_manifest_sha256),
-                   heartbeat=? WHERE reservation_ref=? AND version=?
-                   AND (candidate_manifest_sha256 IS NULL OR candidate_manifest_sha256=?)""",
+                   heartbeat=? WHERE reservation_ref=?""",
                 (
                     state,
                     state,
@@ -269,7 +301,6 @@ class Exchange:
                     candidate_manifest_sha256,
                     time.time(),
                     row["reservation_ref"],
-                    row["version"],
-                    candidate_manifest_sha256,
                 ),
             )
+            return True

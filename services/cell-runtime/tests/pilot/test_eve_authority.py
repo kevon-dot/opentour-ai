@@ -2,6 +2,7 @@
 
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 
@@ -343,6 +344,15 @@ def test_completed_candidate_receipt_survives_reopen_and_legacy_rows_stay_unboun
         ex.observe(
             initial, "completed", step=7, trainer_id="trainer", candidate_manifest_sha256=proof
         )
+    with pytest.raises(ValueError, match="receipt_required"):
+        ex.observe(
+            initial | {"total_steps": 1},
+            "completed",
+            step=1,
+            trainer_id="trainer",
+            candidate_manifest_sha256=proof,
+        )
+    assert ex.get("one") == initial
     with pytest.raises(ValueError, match="requires_completion"):
         ex.observe(initial, "running", candidate_manifest_sha256=proof)
     ex.observe(initial, "completed", step=8, trainer_id="trainer", candidate_manifest_sha256=proof)
@@ -356,5 +366,86 @@ def test_completed_candidate_receipt_survives_reopen_and_legacy_rows_stay_unboun
     # An upgrade must not invent proof for earlier completed jobs.
     with reopened.transaction() as db:
         db.execute("ALTER TABLE eve_jobs DROP COLUMN candidate_manifest_sha256")
-    migrated = Exchange(path).get("one")
+    legacy = Exchange(path)
+    migrated = legacy.get("one")
     assert migrated["state"] == "completed" and migrated["candidate_manifest_sha256"] is None
+    assert not legacy.observe(
+        migrated, "completed", step=8, trainer_id="trainer", candidate_manifest_sha256=proof
+    )
+    assert legacy.get("one") == migrated
+
+
+def test_reordered_observations_keep_measured_steps_checkpoint_and_usage(tmp_path):
+    exchange = Exchange(tmp_path.resolve() / "exchange")
+    now = int(time.time())
+    spec = {
+        "reviewer": "owner",
+        "reservation_ref": "one",
+        "starts_at": now - 1,
+        "deadline": now + 300,
+        "steps": 8,
+    }
+    queued = exchange.admit("one", spec, actor="owner", decision_key="generated-click")
+    assert exchange.observe(queued, "running", step=2, seconds=8, trainer_id="trainer")
+    older = exchange.get("one")
+    assert exchange.observe(older, "running", step=4, checkpoint=3, seconds=12)
+    current = exchange.get("one")
+    assert older["revision"] == current["revision"]
+
+    for measurement in (
+        {"step": 3},
+        {"checkpoint": 2},
+        {"seconds": 11},
+        {"step": True},
+        {"step": 9},
+        {"checkpoint": 5},
+        {"trainer_id": "wrong-trainer"},
+    ):
+        assert not exchange.observe(older, "running", **measurement)
+        assert exchange.get("one") == current
+
+    for field, value in (("run_ref", "other"), ("spec_digest", "9" * 64)):
+        assert not exchange.observe(older | {field: value}, "running", step=5)
+        assert exchange.get("one") == current
+
+    assert exchange.observe(older, "running", step=4, checkpoint=3, seconds=12)
+    pausing = exchange.control("one", "pause", current["revision"], "pause")
+    assert not exchange.observe(older, "running", step=5, seconds=15)
+    assert exchange.get("one") == pausing
+    assert exchange.observe(pausing, "paused", step=5, checkpoint=5, seconds=15)
+    paused = exchange.get("one")
+    resuming = exchange.control("one", "resume", paused["revision"], "resume")
+    assert exchange.observe(resuming, "running", step=6, seconds=18)
+    running = exchange.get("one")
+    assert running["checkpoint_step"] == 5
+    stopping = exchange.control("one", "stop", running["revision"], "stop")
+    assert exchange.observe(stopping, "stopped", step=6, seconds=18)
+    exchange.mark_reported(exchange.get("one"))
+    stopped = exchange.get("one")
+    assert not exchange.observe(stopped, "running", step=7, seconds=19)
+    assert not exchange.observe(stopped, "stopped", step=8, seconds=99)
+    assert exchange.observe(stopped, "stopped", step=6, seconds=18)
+    assert exchange.get("one") == stopped
+
+
+def test_concurrent_receipts_cannot_move_same_generation_backwards(tmp_path):
+    exchange = Exchange(tmp_path.resolve() / "exchange")
+    now = int(time.time())
+    spec = {
+        "reviewer": "owner",
+        "reservation_ref": "one",
+        "starts_at": now - 1,
+        "deadline": now + 300,
+        "steps": 8,
+    }
+    queued = exchange.admit("one", spec, actor="owner", decision_key="generated-click")
+    assert exchange.observe(queued, "running", step=1, seconds=2)
+    running = exchange.get("one")
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        late = workers.submit(exchange.observe, running, "running", step=3, seconds=6)
+        new = workers.submit(exchange.observe, running, "running", step=4, seconds=8)
+        late.result()
+        assert new.result()
+    latest = exchange.get("one")
+    assert latest["revision"] == running["revision"]
+    assert (latest["completed_steps"], latest["active_seconds"]) == (4, 8)
