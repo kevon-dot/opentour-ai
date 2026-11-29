@@ -68,6 +68,7 @@ def source_snapshot(tmp_path):
         *settings["ASSETS"].values(),
         *(f"{settings['CELL']}/src/{name}" for name in settings["MODULES"]),
         *(f"{settings['JOURNAL']}/src/{name}" for name in settings["JOURNAL_MODULES"]),
+        *(f"{settings['TRAINING']}/src/{name}" for name in settings["PREFIT_MODULES"]),
     }
     repo = tmp_path / "snapshot"
     for path in paths:
@@ -142,6 +143,12 @@ def test_reproducible_kit_runs_isolated_data_mcp_and_slack_entrypoints(tmp_path,
         for module in settings["JOURNAL_MODULES"]:
             source = root / settings["JOURNAL"] / "src" / module
             assert archive.read(module) == source.read_bytes()
+        for module in settings["PREFIT_MODULES"]:
+            source = root / settings["TRAINING"] / "src" / module
+            assert archive.read(module) == source.read_bytes()
+        assert "opentour_training/evaluation/statistics_kernel.py" not in archive.namelist()
+        assert "opentour_training/training/eve_sft.py" not in archive.namelist()
+        assert "opentour_training/training/eve_run.py" not in archive.namelist()
     executable = [*python, str(target / "opentour-slack.pyz")]
     subprocess.run(
         [
@@ -149,8 +156,11 @@ def test_reproducible_kit_runs_isolated_data_mcp_and_slack_entrypoints(tmp_path,
             "-c",
             "import sys; sys.path.insert(0, sys.argv[1]); "
             "from opentour_cell.pilot import learning_fit_dispatch, mandate_fit_ledger; "
+            "from opentour_training.evaluation import eve_public_residual; "
             "assert learning_fit_dispatch.__file__.startswith(sys.argv[1] + '/'); "
-            "assert mandate_fit_ledger.__file__.startswith(sys.argv[1] + '/')",
+            "assert mandate_fit_ledger.__file__.startswith(sys.argv[1] + '/'); "
+            "assert eve_public_residual.__file__.startswith(sys.argv[1] + '/'); "
+            "assert not {'scipy', 'numpy', 'torch'} & sys.modules.keys()",
             executable[-1],
         ],
         cwd=target,

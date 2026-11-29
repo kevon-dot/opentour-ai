@@ -44,9 +44,9 @@ request before issuing the exact native spend envelope `eve-spend-mandate.json`.
 
 ## Reserve the verified proposal
 
-Use the same installed worker kit and its pinned Python environment with the approved CPU
-training wheel. The wheel supplies the OPE-562 residual verifier. Prepare still works before
-the wheel or any signed live proof is present. Keep the files in an owner-only handoff directory.
+Use the same installed worker kit and its pinned Python environment. The kit bundles the
+prefit verifier and its wire contracts. Keep the evidence files in an owner-only handoff
+directory. Prepare can run before the signed live proofs are available.
 
 ```sh
 "$OPENTOUR_WORKER_PYTHON" -I -B "$OPENTOUR_WORKER_KIT/opentour-slack.pyz" \

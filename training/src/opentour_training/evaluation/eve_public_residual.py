@@ -11,9 +11,9 @@ from dataclasses import dataclass
 from typing import Any
 
 from opentour_training.evaluation import eve_benchmark as eb
+from opentour_training.evaluation import eve_capture_contract as capture
 from opentour_training.evaluation import eve_scan_capture as scan
-from opentour_training.training import eve_dev_capture as capture
-from opentour_training.training import eve_sft as eve
+from opentour_training.training import eve_model_pin as eve
 
 ENGAGEMENT = "public-eve-rehearsal"
 REGISTRY_ID = "public-eve-rehearsal-training-issuers"

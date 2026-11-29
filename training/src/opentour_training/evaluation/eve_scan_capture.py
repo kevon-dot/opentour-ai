@@ -15,8 +15,8 @@ from contextlib import contextmanager
 from typing import Any
 
 from opentour_training.evaluation import eve_benchmark as eb
-from opentour_training.training import eve_dev_capture as capture
-from opentour_training.training import eve_sft as eve
+from opentour_training.evaluation import eve_capture_contract as capture
+from opentour_training.training import eve_model_pin as eve
 
 
 def _need(condition: object, code: str) -> None:

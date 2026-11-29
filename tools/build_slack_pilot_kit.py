@@ -19,6 +19,7 @@ BUILDER = "tools/build_slack_pilot_kit.py"
 ARCHIVE_HELPER = "tools/build_pilot_kit.py"
 CELL = "services/cell-runtime"
 JOURNAL = "packages/authority-journal"
+TRAINING = "training"
 VERSION = "1.0.0-rc.4"
 PYTHON = (3, 12, 16)
 PLATFORM_VERIFIER = "opentour_cell/pilot/signed_records.py"
@@ -29,6 +30,17 @@ JOURNAL_MODULES = (
     "opentour_journal/models.py",
     "opentour_journal/ports.py",
     "opentour_journal/replay.py",
+)
+PREFIT_MODULES = (
+    "opentour_training/__init__.py",
+    "opentour_training/evaluation/__init__.py",
+    "opentour_training/evaluation/eve_benchmark.py",
+    "opentour_training/evaluation/eve_capture_contract.py",
+    "opentour_training/evaluation/eve_capture_custodian.py",
+    "opentour_training/evaluation/eve_public_residual.py",
+    "opentour_training/evaluation/eve_scan_capture.py",
+    "opentour_training/training/__init__.py",
+    "opentour_training/training/eve_model_pin.py",
 )
 MODULES = (
     "opentour_cell/__init__.py",
@@ -339,6 +351,7 @@ def build(revision: str) -> bytes:
     archive = runpy.run_path(str(ROOT / ARCHIVE_HELPER))["_archive"]
     modules = {name: read(f"{CELL}/src/{name}") for name in MODULES}
     modules.update({name: read(f"{JOURNAL}/src/{name}") for name in JOURNAL_MODULES})
+    modules.update({name: read(f"{TRAINING}/src/{name}") for name in PREFIT_MODULES})
     verifier_path = f"{CELL}/src/{PLATFORM_VERIFIER}"
     verifier_bundled = bool(_git("ls-tree", "--name-only", revision, "--", verifier_path).strip())
     root_digest = None
