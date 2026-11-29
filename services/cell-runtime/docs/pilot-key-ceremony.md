@@ -2,6 +2,35 @@
 
 The operator prepares the public files. Each key holder takes part when their device or signature is needed. The public EVE rehearsal uses its own engagement ID and owner.
 
+## Four-key public rehearsal
+
+The owner approved one isolated `public-eve-rehearsal` with registry
+`public-eve-rehearsal-issuers`. Use one PIV token each for the root, custodian,
+independent evaluator and benchmark auditor. Keep one separate owner key in the
+owner's device keystore. Use the five primary/owner filenames in the table
+below and confirm each fingerprint independently. The public signing window
+must be current and can last at most seven days. The standard template still
+requires the four separate backup devices.
+
+```sh
+.venv/bin/python tools/pilot_ceremony.py template --four-key-public public-inputs
+```
+
+The public template pre-fills the profile, scope and permitted consent
+purposes. Enter the ceremony timestamps and five confirmed fingerprints. The
+remaining commands use the same signature and first-start verification
+procedure, with one root public key and three issuer public keys in the
+registry. Build and verify a dedicated worker release with this root pin for
+the public engagement. The owner and custodian still co-sign the engagement
+authority. Real training and eligible release each require their own approval
+in private Slack. The approved Google Cloud window is capped at $10 all-in
+and four hours.
+
+On a Mac with Secure Enclave, the owner can use a locally operated P-256
+signer with user presence. Keep its device-bound handle outside the shared
+kit. Confirm the enrollment transcript and its SHA-256 before signing. Only
+the public key and detached signature go back to the ceremony operator.
+
 ## What to bring
 
 | Role | Devices or key | Public-key filenames |
@@ -12,7 +41,7 @@ The operator prepares the public files. Each key holder takes part when their de
 | Benchmark auditor | Primary PIV token and sealed backup | `auditor-primary.der`, `auditor-backup.der` |
 | Engagement owner | An owner-controlled P-256 key on a separate token or in their device keystore | `owner.der` |
 
-The four issuer roles require eight PIV-capable devices. Each backup generates its own key. The owner can use their existing supported device. Name the custodians, the evaluator, the auditor and the owner in the dated private ceremony record. The evaluator controls their own devices independently of the worker operator.
+The standard template uses eight PIV-capable devices. Each backup generates its own key. The owner can use their existing supported device. Name the custodians, the evaluator, the auditor and the owner in the dated private ceremony record. The evaluator controls their own devices independently of the worker operator.
 
 ## Each holder generates and confirms their public key
 
@@ -33,11 +62,11 @@ ykman piv keys info 9c
 openssl dgst -sha256 "$PUBLIC_KEY_FILE"
 ```
 
-Record each role, primary or backup designation, token serial, public-key SHA-256, custodian and date privately. Confirm the key originated on the token. Seal backups separately. Send the nine public DER files to the operator. Each holder confirms the displayed fingerprint independently. For the engagement owner, use an independently established channel such as a known phone number. The owner retains a copy of every record they sign. [Operator ceremony](https://linear.app/opentourai/issue/OPE-582) · [Customer-owner confirmation](https://linear.app/opentourai/issue/OPE-583)
+Record each role, primary or backup designation, token serial, public-key SHA-256, custodian and date privately. Confirm the key originated on the token. For the standard profile, seal backups separately. Send the public DER files for the chosen template to the operator. Each holder confirms the displayed fingerprint independently. For the engagement owner, use an independently established channel such as a known phone number. The owner retains a copy of every record they sign. [Operator ceremony](https://linear.app/opentourai/issue/OPE-582) · [Customer-owner confirmation](https://linear.app/opentourai/issue/OPE-583)
 
 ## The operator prepares the files to sign
 
-On a checkout of the reviewed release, stage the project's frozen `opentour-cell` Python environment before the offline ceremony. The following command creates a private directory and a blank manifest with all nine role labels. Fill the six fields and place the corresponding DER files in that directory.
+On a checkout of the reviewed release, stage the project's frozen `opentour-cell` Python environment before the offline ceremony. The following standard command creates a private directory and a blank manifest with all nine role labels. For the four-key public rehearsal, use the scoped template above. Fill the remaining fields and place the corresponding DER files in that directory.
 
 ```sh
 .venv/bin/python tools/pilot_ceremony.py template public-inputs
@@ -49,7 +78,7 @@ On a checkout of the reviewed release, stage the project's frozen `opentour-cell
 | `engagement_id` | The agreed public EVE rehearsal engagement ID |
 | `issued_at`, `not_after` | The approved current validity window, both UTC timestamps in `YYYY-MM-DDTHH:MM:SS.mmmZ` format |
 | `consent_purposes` | The owner-approved subset of `opentour.pilot.engagement-grant.v1`, `opentour.pilot.routing-policy.v1` and `opentour.pilot.spend-mandate.v1` |
-| `fingerprints` | A JSON object with all nine filename stems as keys and their independently confirmed, lowercase SHA-256 values |
+| `fingerprints` | A JSON object with the template's filename stems as keys and their independently confirmed, lowercase SHA-256 values |
 
 For example, the `root-primary` entry holds the fingerprint for `root-primary.der`. The owner can see the exact consent purposes before signing. A consent scope describes the records the owner may later co-sign. The engagement grant, routing policy and paid mandate have their own separate approval and signing steps.
 
@@ -57,7 +86,7 @@ For example, the `root-primary` entry holds the fingerprint for `root-primary.de
 .venv/bin/python tools/pilot_ceremony.py prepare public-inputs prepared
 ```
 
-Review `prepared/pilot-registry-root.json`, which lists both operator-root keys. Review `prepared/issuer-registry.transcript.json`, which names the other six issuer keys and their permitted purposes. Review `prepared/customer-enrolment.transcript.json` with the customer owner, including the engagement, owner public key, consent purposes and expiry. Record the root-pin file's SHA-256 in the private ceremony record for independent release review.
+Review `prepared/pilot-registry-root.json` for the root keys in the chosen profile. Review `prepared/issuer-registry.transcript.json` for the other issuer keys and their permitted purposes. Review `prepared/customer-enrolment.transcript.json` with the customer owner, including the engagement, owner public key, consent purposes and expiry. Record the root-pin file's SHA-256 in the private ceremony record for independent release review.
 
 ## Signatures for enrollment and role qualification
 
@@ -84,7 +113,7 @@ The operator uses the first three detached signatures to assemble the two setup 
 .venv/bin/python tools/pilot_ceremony.py assemble-witness public-inputs prepared detached witness
 ```
 
-Hand back `public-handoff/pilot-registry-root.json` and its independently confirmed SHA-256, `pilot-issuer-registry.json`, `pilot-customer-enrolment.json` and the dated private ceremony record. Give the engagement owner their signed copy. Keep custody details in the private installation record. All nine private keys and each PIN remain with their holder.
+Hand back `public-handoff/pilot-registry-root.json` and its independently confirmed SHA-256, `pilot-issuer-registry.json`, `pilot-customer-enrolment.json` and the dated private ceremony record. Give the engagement owner their signed copy. Keep custody details in the private installation record. Private keys and PINs remain with their holders.
 
 The platform custodian independently reviews the public root pin, compiles its SHA-256 into the verified worker and delivers that release. The installer stages the two signed files and passes the independently confirmed SHA-256 of `owner.der` on first start. The fingerprint of `owner.der` and the digest of `pilot-registry-root.json` identify different inputs. Training and release then require their own Slack decisions inside the signed scope. [First-start procedure](../integrations/worker-host/README.md) · [Signing contract](https://linear.app/opentourai/issue/OPE-566)
 

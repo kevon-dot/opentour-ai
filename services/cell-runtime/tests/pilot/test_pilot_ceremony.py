@@ -20,29 +20,39 @@ ceremony = runpy.run_path(str(SCRIPT))
 
 
 @pytest.fixture
-def site(tmp_path):
+def site(tmp_path, request):
+    four_key_public = getattr(request, "param", False)
     pub = tmp_path / "public"
     pub.mkdir()
     signers = {}
-    for label, role in ceremony["ISSUERS"].items():
-        for member in ("primary", "backup"):
-            signers[f"{label}-{member}"] = Signer(role, registry_revision="1")
-    signers["owner"] = Signer(sr.CUSTOMER_OWNER, registry_revision="1")
+    roles = ceremony["PUBLIC_KEY_ROLES" if four_key_public else "KEY_ROLES"]
+    for label, role in roles.items():
+        signers[label] = Signer(role, registry_revision="1")
     fingerprints = {}
     for label, signer in signers.items():
         (pub / f"{label}.der").write_bytes(signer.der)
         fingerprints[label] = sha256(signer.der)
         signer.key_id = f"{label}-{fingerprints[label]}"
-    request = {
-        "engagement_id": "generated-public-rehearsal",
-        "registry_id": "generated-operator-registry",
-        "issued_at": stamp(-60),
-        "not_after": stamp(3600),
-        "consent_purposes": [sr.SPEND_MANDATE_PURPOSE, sr.GRANT_PURPOSE, sr.ROUTING_POLICY_PURPOSE],
-        "fingerprints": fingerprints,
-    }
-    (pub / "ceremony.json").write_bytes(canonical(request))
-    return pub, signers, request
+    manifest = json.loads(ceremony["blank_manifest"](four_key_public=four_key_public))
+    if not four_key_public:
+        manifest.update(
+            engagement_id="generated-public-rehearsal",
+            registry_id="generated-operator-registry",
+        )
+    manifest.update(
+        {
+            "issued_at": stamp(-60),
+            "not_after": stamp(3600),
+            "consent_purposes": [
+                sr.SPEND_MANDATE_PURPOSE,
+                sr.GRANT_PURPOSE,
+                sr.ROUTING_POLICY_PURPOSE,
+            ],
+            "fingerprints": fingerprints,
+        }
+    )
+    (pub / "ceremony.json").write_bytes(canonical(manifest))
+    return pub, signers, manifest
 
 
 def invoke(*args):
@@ -96,8 +106,26 @@ def test_template_contains_only_blank_role_labels_and_grants_no_authority(tmp_pa
     assert not output.exists()
 
 
+def test_public_template_pins_the_scope_and_contains_only_blank_fingerprints(tmp_path):
+    inputs = tmp_path / "inputs"
+    assert invoke("template", "--four-key-public", inputs)[0] == 0
+    manifest = json.loads((inputs / "ceremony.json").read_bytes())
+    assert manifest["profile"] == "four-key-public-eve"
+    assert manifest["engagement_id"] == "public-eve-rehearsal"
+    assert manifest["registry_id"] == "public-eve-rehearsal-issuers"
+    assert manifest["issued_at"] is manifest["not_after"] is None
+    assert manifest["fingerprints"] == dict.fromkeys(
+        ["root-primary", "custodian-primary", "evaluator-primary", "auditor-primary", "owner"]
+    )
+    assert invoke("prepare", inputs, tmp_path / "output")[0] == 2
+
+
+@pytest.mark.parametrize(
+    "site", [False, True], ids=["with-backups", "public-four-keys"], indirect=True
+)
 def test_complete_cli_handoff_is_accepted_by_the_native_verifier(site, tmp_path, monkeypatch):
     public, signers, request = site
+    member = "primary" if "profile" in request else "backup"
     drafts, signatures, final = [tmp_path / n for n in ("drafts", "detached", "handoff")]
     code, receipt = invoke("prepare", public, drafts)
     assert code == 0 and receipt["status"] == "transcripts_prepared"
@@ -107,9 +135,9 @@ def test_complete_cli_handoff_is_accepted_by_the_native_verifier(site, tmp_path,
     assert code == 0 and published["status"] == "public_handoff_assembled"
     assert {p.name: sha256(p.read_bytes()) for p in final.iterdir()} == published["sha256"]
     pin = final / "pilot-registry-root.json"
-    assert len(json.loads(pin.read_bytes())["root_keys"]) == 2
+    assert len(json.loads(pin.read_bytes())["root_keys"]) == (1 if member == "primary" else 2)
     reg = (final / "pilot-issuer-registry.json").read_bytes()
-    assert len(json.loads(reg)["payload"]["keys"]) == 6
+    assert len(json.loads(reg)["payload"]["keys"]) == (3 if member == "primary" else 6)
     state = tmp_path / "private-state"
     state.mkdir(mode=0o700)
     # This is an isolated generated verifier, with the public root for this test alone.
@@ -156,13 +184,13 @@ def test_complete_cli_handoff_is_accepted_by_the_native_verifier(site, tmp_path,
     payload["evidence_type"] = "generated-ceremony-sentinel"
     for name, purpose, wrong in [
         ("evaluator-primary", sr.VERDICT_PURPOSE, sr.BENCHMARK_AUDIT_PURPOSE),
-        ("auditor-backup", sr.BENCHMARK_AUDIT_PURPOSE, sr.VERDICT_PURPOSE),
+        (f"auditor-{member}", sr.BENCHMARK_AUDIT_PURPOSE, sr.VERDICT_PURPOSE),
     ]:
         record = sign(payload, purpose, signers[name])
         assert verifier.verify(record, purpose) == payload
         with pytest.raises(sr.PilotRecordRefused):
             verifier.verify(record, wrong)
-    correct = sign(payload, sr.GRANT_PURPOSE, signers["owner"], signers["custodian-backup"])
+    correct = sign(payload, sr.GRANT_PURPOSE, signers["owner"], signers[f"custodian-{member}"])
     assert verifier.verify(correct, sr.GRANT_PURPOSE) == payload
     with pytest.raises(sr.PilotRecordRefused):
         verifier.verify(correct, sr.ROUTING_POLICY_PURPOSE)
@@ -170,6 +198,66 @@ def test_complete_cli_handoff_is_accepted_by_the_native_verifier(site, tmp_path,
         invoke("assemble", public, drafts, signatures, final)[1]["reason"]
         == "output_directory_already_exists"
     )
+
+
+@pytest.mark.parametrize("site", [True], indirect=True)
+@pytest.mark.parametrize(
+    "problem,reason",
+    [
+        ("engagement", "four_key_public_scope_mismatch"),
+        ("registry", "four_key_public_scope_mismatch"),
+        ("implicit", "four_key_public_profile_required"),
+        ("unknown", "unknown_ceremony_profile"),
+        ("missing", "all_five_confirmed_fingerprints_required"),
+        ("backup", "all_five_confirmed_fingerprints_required"),
+        ("duplicate", "unconfirmed_or_reused_public_key"),
+        ("long", "invalid_ceremony_window"),
+        ("expired", "invalid_ceremony_window"),
+    ],
+)
+def test_public_exception_refuses_wrong_scope_keys_or_window(site, tmp_path, problem, reason):
+    public, signers, manifest = site
+    if problem == "engagement":
+        manifest["engagement_id"] = "generated-other-site"
+    elif problem == "registry":
+        manifest["registry_id"] = "generated-other-registry"
+    elif problem == "implicit":
+        del manifest["profile"]
+    elif problem == "unknown":
+        manifest["profile"] = "generated-other-profile"
+    elif problem == "missing":
+        del manifest["fingerprints"]["owner"]
+    elif problem == "backup":
+        manifest["fingerprints"]["root-backup"] = "a" * 64
+    elif problem == "duplicate":
+        (public / "owner.der").write_bytes(signers["custodian-primary"].der)
+        manifest["fingerprints"]["owner"] = manifest["fingerprints"]["custodian-primary"]
+    elif problem == "long":
+        manifest["not_after"] = stamp(7 * 86400)
+    else:
+        manifest.update(issued_at=stamp(-7200), not_after=stamp(-60))
+    (public / "ceremony.json").write_bytes(canonical(manifest))
+    destination = tmp_path / "output"
+    assert invoke("prepare", public, destination) == (2, {"status": "held", "reason": reason})
+    assert not destination.exists()
+
+
+@pytest.mark.parametrize("site", [True], indirect=True)
+def test_public_exception_refuses_substituted_owner_signature(site, tmp_path):
+    public, signers, _ = site
+    drafts, signatures, destination = [
+        tmp_path / name for name in ("drafts", "signatures", "final")
+    ]
+    assert invoke("prepare", public, drafts)[0] == 0
+    token_outputs(drafts, signatures, signers)
+    (signatures / "enrolment-owner.sig").write_bytes(
+        (signatures / "enrolment-custodian.sig").read_bytes()
+    )
+    assert invoke("assemble", public, drafts, signatures, destination) == (
+        2,
+        {"status": "held", "reason": "detached_signature_does_not_match"},
+    )
+    assert not destination.exists()
 
 
 @pytest.mark.parametrize(

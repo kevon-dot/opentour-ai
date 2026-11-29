@@ -8,7 +8,7 @@ import json
 import os
 import stat
 import tempfile
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +30,11 @@ KEY_ROLES = {
     f"{label}-{member}": role for label, role in ISSUERS.items() for member in ("primary", "backup")
 }
 KEY_ROLES["owner"] = sr.CUSTOMER_OWNER
+PUBLIC_PROFILE = "four-key-public-eve"
+PUBLIC_ENGAGEMENT = "public-eve-rehearsal"
+PUBLIC_REGISTRY = "public-eve-rehearsal-issuers"
+PUBLIC_KEY_ROLES = {name: role for name, role in KEY_ROLES.items() if not name.endswith("-backup")}
+PUBLIC_MAX_VALIDITY = timedelta(days=7)
 EVE_CONSENT = {sr.GRANT_PURPOSE, sr.ROUTING_POLICY_PURPOSE, sr.SPEND_MANDATE_PURPOSE}
 ROOT_FILE = "pilot-registry-root.json"
 REGISTRY_TRANSCRIPT = "issuer-registry.transcript.json"
@@ -44,17 +49,24 @@ class CeremonyError(ValueError):
     """A fixed public diagnostic for the ceremony operator."""
 
 
-def blank_manifest() -> bytes:
-    return canonical(
-        {
-            "registry_id": None,
-            "engagement_id": None,
-            "issued_at": None,
-            "not_after": None,
-            "consent_purposes": [],
-            "fingerprints": dict.fromkeys(KEY_ROLES),
-        }
-    )
+def blank_manifest(*, four_key_public: bool = False) -> bytes:
+    manifest = {
+        "registry_id": None,
+        "engagement_id": None,
+        "issued_at": None,
+        "not_after": None,
+        "consent_purposes": [],
+        "fingerprints": dict.fromkeys(KEY_ROLES),
+    }
+    if four_key_public:
+        manifest.update(
+            profile=PUBLIC_PROFILE,
+            registry_id=PUBLIC_REGISTRY,
+            engagement_id=PUBLIC_ENGAGEMENT,
+            consent_purposes=sorted(EVE_CONSENT),
+            fingerprints=dict.fromkeys(PUBLIC_KEY_ROLES),
+        )
+    return canonical(manifest)
 
 
 def read_file(path: Path, limit: int) -> bytes:
@@ -78,8 +90,22 @@ def materials(directory: Path) -> tuple[dict[str, bytes], dict[str, dict[str, An
         "consent_purposes",
         "fingerprints",
     }
-    if not isinstance(request, dict) or set(request) != required:
+    if not isinstance(request, dict):
         raise CeremonyError("invalid_ceremony_request")
+    four_key_public = "profile" in request
+    if four_key_public:
+        required.add("profile")
+        if request["profile"] != PUBLIC_PROFILE:
+            raise CeremonyError("unknown_ceremony_profile")
+    if set(request) != required:
+        raise CeremonyError("invalid_ceremony_request")
+    scope = request["engagement_id"], request["registry_id"]
+    if four_key_public and scope != (PUBLIC_ENGAGEMENT, PUBLIC_REGISTRY):
+        raise CeremonyError("four_key_public_scope_mismatch")
+    if not four_key_public and (scope[0] == PUBLIC_ENGAGEMENT or scope[1] == PUBLIC_REGISTRY):
+        raise CeremonyError("four_key_public_profile_required")
+    key_roles = PUBLIC_KEY_ROLES if four_key_public else KEY_ROLES
+    max_validity = PUBLIC_MAX_VALIDITY if four_key_public else sr.MAX_VALIDITY
     for field in ("engagement_id", "registry_id"):
         identifier = TypeAdapter(Id).validate_python(request[field])
         if (
@@ -95,7 +121,7 @@ def materials(directory: Path) -> tuple[dict[str, bytes], dict[str, dict[str, An
     now = datetime.now(UTC)
     if (
         not since < until
-        or until - since > sr.MAX_VALIDITY
+        or until - since > max_validity
         or not since - sr.ISSUED_AT_SKEW <= now < until
     ):
         raise CeremonyError("invalid_ceremony_window")
@@ -108,8 +134,12 @@ def materials(directory: Path) -> tuple[dict[str, bytes], dict[str, dict[str, An
     ):
         raise CeremonyError("invalid_eve_consent_purposes")
     expected = request["fingerprints"]
-    if not isinstance(expected, dict) or set(expected) != set(KEY_ROLES):
-        raise CeremonyError("all_nine_confirmed_fingerprints_required")
+    if not isinstance(expected, dict) or set(expected) != set(key_roles):
+        raise CeremonyError(
+            "all_five_confirmed_fingerprints_required"
+            if four_key_public
+            else "all_nine_confirmed_fingerprints_required"
+        )
     purposes = {
         sr.OPERATOR_ROOT: [sr.REGISTRY_PURPOSE],
         sr.OPERATOR_CUSTODIAN: sorted([sr.ENROLMENT_PURPOSE, *consent]),
@@ -118,7 +148,7 @@ def materials(directory: Path) -> tuple[dict[str, bytes], dict[str, dict[str, An
     }
     keys: dict[str, dict[str, Any]] = {}
     seen = set()
-    for name, role in KEY_ROLES.items():
+    for name, role in key_roles.items():
         der = read_file(directory / f"{name}.der", 512)
         digest = sha256(der)
         if digest != expected[name] or digest in seen:
@@ -148,7 +178,7 @@ def materials(directory: Path) -> tuple[dict[str, bytes], dict[str, dict[str, An
         **common,
         "kind": "opentour.pilot.registry-root.v1",
         "minimum_registry_revision": "1",
-        "root_keys": [keys["root-primary"], keys["root-backup"]],
+        "root_keys": [keys[name] for name, role in key_roles.items() if role == sr.OPERATOR_ROOT],
     }
     registry = {
         **common,
@@ -156,7 +186,7 @@ def materials(directory: Path) -> tuple[dict[str, bytes], dict[str, dict[str, An
         "revision": "1",
         "keys": [
             keys[name]
-            for name, role in KEY_ROLES.items()
+            for name, role in key_roles.items()
             if role not in {sr.OPERATOR_ROOT, sr.CUSTOMER_OWNER}
         ],
     }
@@ -268,7 +298,13 @@ def assembly(action: str, inputs: Path, prepared: Path, signatures: Path) -> dic
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("template").add_argument("output", type=Path)
+    template = commands.add_parser("template")
+    template.add_argument("output", type=Path)
+    template.add_argument(
+        "--four-key-public",
+        action="store_true",
+        help="create the scoped public EVE manifest with one PIV key per issuer role",
+    )
     for action in ("prepare", "assemble", "assemble-witness"):
         sub = commands.add_parser(action)
         sub.add_argument("inputs", type=Path)
@@ -279,7 +315,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         if args.command == "template":
-            files = {"ceremony.json": blank_manifest()}
+            files = {"ceremony.json": blank_manifest(four_key_public=args.four_key_public)}
         elif args.command == "prepare":
             files, _ = materials(args.inputs)
         else:
