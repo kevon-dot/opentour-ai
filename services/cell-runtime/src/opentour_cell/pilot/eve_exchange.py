@@ -228,7 +228,8 @@ class Exchange:
         seconds: int | None = None,
         trainer_id: str | None = None,
         candidate_manifest_sha256: str | None = None,
-    ) -> None:
+    ) -> bool:
+        """Acknowledge current trainer state and monotone measurements in one transaction."""
         if state == "completed":
             if (
                 step != row["total_steps"]
@@ -251,13 +252,36 @@ class Exchange:
         }:
             raise ValueError("unknown_eve_state")
         with self.transaction() as db:
+            current = self._row(db, row["reservation_ref"])
+            if current is None or any(
+                current[field] != row.get(field) for field in ("run_ref", "spec_digest", "version")
+            ):
+                return False
+            if trainer_id is not None and current["trainer_id"] not in {None, trainer_id}:
+                return False
+            if current["candidate_manifest_sha256"] not in {None, candidate_manifest_sha256}:
+                return False
+            measurements = (
+                (step, current["completed_steps"]),
+                (checkpoint, current["checkpoint_step"]),
+                (seconds, current["active_seconds"]),
+            )
+            if any(
+                value is not None and (type(value) is not int or value < (previous or 0))
+                for value, previous in measurements
+            ):
+                return False
+            completed = step if step is not None else current["completed_steps"] or 0
+            if completed > current["total_steps"] or (
+                checkpoint is not None and checkpoint > completed
+            ):
+                return False
             db.execute(
                 """UPDATE eve_jobs SET state=?,version=version+(state!=?),requested=?,
                    completed_steps=coalesce(?,completed_steps),checkpoint_step=coalesce(?,checkpoint_step),
                    active_seconds=coalesce(?,active_seconds),trainer_id=coalesce(?,trainer_id),
                    candidate_manifest_sha256=coalesce(?,candidate_manifest_sha256),
-                   heartbeat=? WHERE reservation_ref=? AND version=?
-                   AND (candidate_manifest_sha256 IS NULL OR candidate_manifest_sha256=?)""",
+                   heartbeat=? WHERE reservation_ref=?""",
                 (
                     state,
                     state,
@@ -269,7 +293,6 @@ class Exchange:
                     candidate_manifest_sha256,
                     time.time(),
                     row["reservation_ref"],
-                    row["version"],
-                    candidate_manifest_sha256,
                 ),
             )
+            return True
