@@ -16,13 +16,11 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from opentour_training.training.eve_model_pin import (
-    BASE_REVISION,
-    BASE_SHA256,
-    COMPANION_SHA256,
-    GROUNDING_REPAIR,
-    digest,
-)
+from opentour_training.training.eve_model_pin import BASE_REVISION as BASE_REVISION
+from opentour_training.training.eve_model_pin import BASE_SHA256 as BASE_SHA256
+from opentour_training.training.eve_model_pin import COMPANION_SHA256 as COMPANION_SHA256
+from opentour_training.training.eve_model_pin import GROUNDING_REPAIR as GROUNDING_REPAIR
+from opentour_training.training.eve_model_pin import digest as digest
 from opentour_training.training.eve_run import ADAPTER_FILES, Run, file_hashes, sync_directory
 
 MODEL_FILES = (
