@@ -5464,7 +5464,10 @@ class Workbench:
                 and type(plan.can_improve) is bool
                 and (not plan.can_improve or plan.mandate_ref and plan.max_fits > 0)
             )
-            return plan, self.journal.opaque("learning_plan", asdict(plan))
+            terms = asdict(plan)
+            if plan.proposed_run_ref is None:
+                del terms["proposed_run_ref"]  # Keep previously issued modal and run pins valid.
+            return plan, self.journal.opaque("learning_plan", terms)
 
     def _learning_run_pin(self, plan: LearningPlan, receipt: LearningStatus) -> str:
         from opentour_cell.pilot.slack_learning import bind_approval
@@ -5516,21 +5519,29 @@ class Workbench:
 
     def _current_learning_card(
         self, cfg: Settings
-    ) -> tuple[LearningPlan, LearningStatus, str] | None:
+    ) -> tuple[LearningPlan, LearningStatus | None, str, str] | None:
         service = self.learning_service
         if service is None or not cfg.channel_aggregates:
             return None
         workflow = self._live_workflow(cfg, cfg.reviewer)
         bound = self._learning_plan(cfg.reviewer, workflow)
-        if not bound or not bound[0].current_run:
+        if not bound:
             return None
-        plan = bound[0]
-        assert plan.current_run
+        plan, pin = bound
         _check(self._can_control_learning(cfg, plan))
-        receipt = service.status(plan.scope, plan.current_run)
-        receipt.validate()
-        _check(receipt.run_ref == plan.current_run)
-        if not receipt.revision:
+        receipt = None
+        if plan.current_run:
+            run = plan.current_run
+            receipt = service.status(plan.scope, run)
+            receipt.validate()
+            _check(receipt.run_ref == run)
+            if not receipt.revision:
+                return None
+            pin = self._learning_run_pin(plan, receipt)
+        elif plan.can_improve and plan.approval_revision and plan.proposed_run_ref:
+            # The signed scanner proposal and its admitted run share one private card.
+            run = plan.proposed_run_ref
+        else:
             return None
         key = self.journal.opaque(
             "learning_card",
@@ -5539,10 +5550,10 @@ class Workbench:
                 workflow,
                 plan.scope.dataset,
                 plan.scope.dataset_revision,
-                receipt.run_ref,
+                run,
             ],
         )
-        return plan, receipt, key
+        return plan, receipt, key, pin
 
     def sync_learning_card(self) -> None:
         """Publish a single card per bound run. A lost initial reply holds the send claim."""
@@ -5637,9 +5648,12 @@ class Workbench:
         self._redact_learning_cards(cfg, projection[2] if projection else "")
         if not projection:
             return
-        plan, receipt, key = projection
-        pin = self._learning_run_pin(plan, receipt)
-        blocks = self.views.learning_progress_blocks(receipt, pin)
+        plan, receipt, key, pin = projection
+        blocks = (
+            self.views.learning_progress_blocks(receipt, pin)
+            if receipt
+            else self.views.learning_proposal_blocks(plan, pin)
+        )
         rendered = self.journal.opaque("learning_render", blocks)
         with self.journal.db() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -5675,7 +5689,11 @@ class Workbench:
                     (key, cfg.learning_thread_ts),
                 )
         # The claim is durable before a Slack call whose accepted response could be lost.
-        payload: Json = dict(channel=cfg.channel, text="Learning run progress", blocks=blocks)
+        payload: Json = dict(
+            channel=cfg.channel,
+            text="Learning run progress" if receipt else "Training approval requested",
+            blocks=blocks,
+        )
         if row:
             response = self.web.chat_update(ts=row["ts"], **payload)
         else:
@@ -5735,7 +5753,8 @@ class Workbench:
         current = self._current_learning_card(cfg)
         _check(current)
         assert current is not None
-        plan, receipt, key = current
+        plan, receipt, key, pin = current
+        _check(action["value"] == pin)
         with self.journal.db() as db:
             self.journal.active(db)
             row = db.execute(
@@ -5747,9 +5766,39 @@ class Workbench:
                 and row["thread"] == cfg.learning_thread_ts
                 and row["rendered"] not in {None, "redacted", "redaction_pending"}
             )
-        self._control_learning(
-            cfg, plan, receipt, LEARNING_CONTROLS[action["action_id"]], action["value"]
+        if receipt is None:
+            _check(action["action_id"] == "ot_learning_improve" and plan.proposed_run_ref)
+            displayed = self.views.learning_proposal_blocks(plan, pin)
+            _check(row["rendered"] == self.journal.opaque("learning_render", displayed))
+            self._start_learning(cfg, plan, pin, "evaluate_and_improve")
+            self.learning_changed.set()
+        else:
+            _check(action["action_id"] in LEARNING_CONTROLS)
+            self._control_learning(cfg, plan, receipt, LEARNING_CONTROLS[action["action_id"]], pin)
+
+    def _start_learning(
+        self, cfg: Settings, plan: LearningPlan, pin: str, operation: Operation
+    ) -> LearningStatus:
+        from opentour_cell.pilot.slack_learning import bind_approval
+
+        improve = operation == "evaluate_and_improve"
+        _check(plan.can_improve if improve else plan.can_benchmark)
+        if improve and plan.approval_revision:
+            _check(self._can_control_learning(cfg, plan))
+            self.private_channel(cfg, plan.scope.actor)
+            _check(
+                self._learning_plan(plan.scope.actor, plan.scope.workflow) == (plan, pin)
+                and self.settings() == cfg
+            )
+        key = self.journal.opaque(
+            "learning_start",
+            bind_approval([plan.scope.__dict__, plan.plan_ref, operation], plan.approval_revision),
         )
+        service = self.learning_service
+        assert service is not None
+        result = service.start(plan.scope, plan.plan_ref, operation, key)
+        result.validate()
+        return result
 
     def _learning_action(
         self,
@@ -5790,22 +5839,10 @@ class Workbench:
         if ctx["kind"] == "learning_plan":
             _check(ctx["job"] == workflow and value == pin)
             if action in {"ot_learning_benchmark", "ot_learning_improve"}:
-                improve = action == "ot_learning_improve"
-                _check(plan.can_improve if improve else plan.can_benchmark)
-                operation: Operation = "evaluate_and_improve" if improve else "benchmark_only"
-                from opentour_cell.pilot.slack_learning import bind_approval
-
-                key = self.journal.opaque(
-                    "learning_start",
-                    bind_approval(
-                        [plan.scope.__dict__, plan.plan_ref, operation], plan.approval_revision
-                    ),
+                operation: Operation = (
+                    "evaluate_and_improve" if action == "ot_learning_improve" else "benchmark_only"
                 )
-                if improve and plan.approval_revision:
-                    _check(self._can_control_learning(cfg, plan))
-                    self.private_channel(cfg, actor)
-                    _check(self._learning_plan(actor, workflow) == bound and self.settings() == cfg)
-                receipt = service.start(plan.scope, plan.plan_ref, operation, key)
+                receipt = self._start_learning(cfg, plan, pin, operation)
             else:
                 _check(action == "ot_learning_status" and plan.current_run)
                 assert plan.current_run
@@ -6428,7 +6465,10 @@ class Workbench:
             _check(not surfaced or surfaced == cfg.channel)
             if body.get("container", {}).get("type") == "message":
                 box = body["container"]
-                if len(actions) == 1 and actions[0].get("action_id") in LEARNING_CONTROLS:
+                if len(actions) == 1 and actions[0].get("action_id") in {
+                    "ot_learning_improve",
+                    *LEARNING_CONTROLS,
+                }:
                     self._learning_card_action(cfg, actor, body)
                     return
                 if (

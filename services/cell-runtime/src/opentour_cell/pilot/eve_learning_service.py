@@ -164,6 +164,9 @@ class EveLearningService:
                     can_improve=reviewer and receipt is None,
                     current_run=receipt.run_ref if receipt is not None else None,
                     approval_revision=digest(grant.spec),
+                    proposed_run_ref=(
+                        self.authority.proposed_run(grant) if reviewer and receipt is None else None
+                    ),
                 )
         except Exception:
             # An unreadable, refused or unverified local enrollment has no disclosable plan.
