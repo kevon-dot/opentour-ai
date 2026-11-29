@@ -29,6 +29,8 @@ reproduced here.
 
 from __future__ import annotations
 
+import hashlib
+import importlib
 import json
 import os
 import subprocess
@@ -562,3 +564,123 @@ def test_p7_evaluator_custody_inside_worker_data_is_refused(installed: Installed
     _private(installed.evaluator_config, config)
     code, held, _ = evaluate(installed)
     assert code == 2 and held["reason"] == "evaluator_custody_overlaps_worker_data"
+
+
+def _allow_host_fields(install: Installed) -> None:
+    install.edit_config(
+        lambda config: config["grants"][1].update(permitted_fields=sorted(wk.HOST_FIELDS))
+    )
+
+
+def test_prepare_host_inputs_binds_private_exact_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Exercise the actual isolated trainer loader without loading any model or GPU libraries.
+    root = Path(__file__).resolve().parents[4]
+    monkeypatch.syspath_prepend(str(root / "training" / "src"))
+    host = importlib.import_module("opentour_training.training.eve_host")
+    trainer = importlib.import_module("opentour_training.training.eve_sft")
+    install = Installed(tmp_path)
+    _allow_host_fields(install)
+    inputs = json.loads(install.inputs.read_bytes())
+    inputs["cases"][0]["context"][0][1] = "generated evidence with café and 几"
+    _private(install.inputs, inputs)
+    args = ("eve_worker", "prepare-host-inputs", "--config", str(install.config))
+    code, result, output = shipped(*args)
+    assert code == 0
+    assert len(output.splitlines()) == 1
+    assert result["status"] == "host_inputs_prepared"
+    assert result["development_rows"] == 3
+    host_inputs = install.worker_dir / wk.HOST_INPUTS
+    paths = [
+        host.staged_input(host_inputs, result[key])
+        for key in ("development_sha256", "protected_sha256")
+    ]
+    development, membership = [trainer.read_file(path, path.stem) for path in paths]
+
+    class FixtureTokenizer:
+        def apply_chat_template(
+            self, messages: list[dict[str, str]], *, tokenize: bool, add_generation_prompt: bool
+        ) -> str:
+            prompt = "".join(f"{item['role']}:{item['content']}" for item in messages)
+            return prompt + "assistant:" if add_generation_prompt else prompt
+
+        def encode(self, text: str, *, add_special_tokens: bool, truncation: bool) -> list[int]:
+            return list(text.encode())
+
+    examples = trainer.fit_examples(FixtureTokenizer(), development, membership)
+    assert all(-100 in example["labels"] for example in examples)
+    protected_case = inputs["cases"][0]
+    case_id = protected_case["case_id"]
+    case_ref = hashlib.sha256(task.canonical(["case", case_id])).hexdigest()
+    position = membership["case_refs"].index(case_ref)
+    context = "\n".join(
+        f"[{reference}] {evidence}" for reference, evidence in protected_case["context"]
+    )
+    prompt = [
+        dict(role="system", content="Answer using only the supplied evidence."),
+        dict(role="user", content=f"Evidence: {context}\nQuestion: {protected_case['question']}"),
+    ]
+    assert membership["prompt_digests"][position] == trainer.digest(prompt)
+    assert case_id.encode() not in paths[1].read_bytes()
+    assert SENTINEL.encode() not in paths[0].read_bytes() + paths[1].read_bytes()
+    assert all(path.stat().st_mode & 0o777 == 0o600 for path in paths)
+    assert shipped(*args)[:2] == (0, result)
+    paths[0].write_bytes(b"[]")
+    with pytest.raises(ValueError, match="eve_input_digest_mismatch"):
+        host.staged_input(host_inputs, result["development_sha256"])
+
+    inputs["development"][0]["family_id"] = "generated-new-development-family"
+    _private(install.inputs, inputs)
+    code, changed, _ = shipped(*args)
+    assert code == 0
+    assert changed["development_sha256"] != result["development_sha256"]
+    assert changed["connector_intent_digest"] != result["connector_intent_digest"]
+    assert changed["protected_sha256"] == result["protected_sha256"]
+    assert install.executions() == 0
+    assert not (install.worker_dir / wk.RESERVATIONS).exists()
+
+
+@pytest.mark.parametrize(
+    ("mutation", "reason"),
+    [
+        ("fields", "training_data_scope_unavailable"),
+        ("grant", "model_capability_unavailable"),
+        ("family", "protected_overlap"),
+        ("question", "protected_overlap"),
+        ("answer", "protected_answer_exposed_fit_payload"),
+        ("blank_answer", "missing_case_family_or_answer"),
+        ("blank_family", "missing_case_family_or_answer"),
+        ("duplicate_prompt", "duplicate_or_protected_training_example"),
+    ],
+)
+def test_prepare_host_inputs_holds_before_writing(
+    tmp_path: Path, mutation: str, reason: str
+) -> None:
+    install = Installed(tmp_path, overlap=mutation == "family")
+    if mutation != "fields":
+        _allow_host_fields(install)
+    if mutation == "grant":
+        install.edit_config(lambda config: config["grants"].pop())
+    inputs = json.loads(install.inputs.read_bytes())
+    rows = inputs["development"]
+    if mutation == "question":
+        rows[0]["question"] = inputs["cases"][0]["question"].upper()
+    if mutation == "answer":
+        rows[0]["answer"] = answer(1)
+    if mutation == "blank_answer":
+        rows[0]["answer"] = "   "
+    if mutation == "blank_family":
+        rows[0]["family_id"] = "   "
+    if mutation == "duplicate_prompt":
+        rows[0]["question"] = rows[1]["question"]
+        rows[0]["context"] = rows[1]["context"]
+    _private(install.inputs, inputs)
+    code, result, output = shipped(
+        "eve_worker", "prepare-host-inputs", "--config", str(install.config)
+    )
+    assert code == 2
+    assert len(output.splitlines()) == 1
+    assert result == {"schema_version": wk.RESULT, "status": "held", "reason": reason}
+    assert not (install.worker_dir / wk.HOST_INPUTS).exists()
+    assert install.executions() == 0

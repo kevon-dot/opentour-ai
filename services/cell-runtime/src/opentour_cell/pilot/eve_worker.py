@@ -54,7 +54,7 @@ import tempfile
 import time
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Never
 
@@ -73,6 +73,7 @@ from opentour_cell.pilot.eve_replay import (
     ReplayManifest,
     Settlement,
     build_result,
+    check_egress,
     freeze,
     plan_guarded_fit,
 )
@@ -93,6 +94,7 @@ from opentour_cell.pilot.eve_task import (
     fit_record,
     intent_digest,
     parse_registration,
+    render_context,
 )
 
 CONFIG = "opentour.pilot.eve-worker-config.v1"
@@ -103,6 +105,9 @@ JOURNAL = "replay-journal.jsonl"
 KEYS = "commitment.keys"
 OUTBOX = "outbox"
 RESERVATIONS = "fit-reservations"
+HOST_INPUTS = "eve-host-inputs"
+HOST_FIELDS = frozenset({"case_ref", "family_ref", "messages", "answer"})
+HOST_ROW_LIMIT = 128
 BASELINE_ACTOR = "baseline_inference"
 TRAINING_ACTOR = "training"
 _MAX_BYTES = 4 << 20
@@ -206,9 +211,13 @@ def _private_dir(path: Path) -> None:
 
 
 def _write_private(path: Path, value: Any) -> None:
+    _write_private_bytes(path, canonical(value))
+
+
+def _write_private_bytes(path: Path, content: bytes) -> None:
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".pending-")
     with os.fdopen(fd, "wb") as handle:
-        handle.write(canonical(value))
+        handle.write(content)
         handle.flush()
         os.fsync(handle.fileno())
     os.chmod(tmp, 0o600)
@@ -517,6 +526,89 @@ def _plan(run: _Run) -> FitPlan:
     )
 
 
+def _host_json(value: object) -> bytes:
+    # Match the installed trainer's prompt fingerprint even for non-ASCII evidence.
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+
+
+def _host_messages(case: EveCase) -> list[dict[str, str]]:
+    return [
+        dict(role="system", content="Answer using only the supplied evidence."),
+        dict(role="user", content=f"Evidence: {render_context(case)}\nQuestion: {case.question}"),
+    ]
+
+
+def _host_ref(kind: str, identifier: str) -> str:
+    if not identifier.strip():
+        raise EveRefusal("missing_case_family_or_answer")
+    return hashlib.sha256(canonical([kind, identifier])).hexdigest()
+
+
+def _host_payloads(run: _Run) -> tuple[bytes, bytes]:
+    development = sorted(run.inputs.development, key=lambda row: row.case.case_id)
+    protected = sorted(run.inputs.cases, key=lambda case: case.case_id)
+    if not protected or len(development) > HOST_ROW_LIMIT:
+        raise EveRefusal("invalid_eve_host_input_count")
+    membership: dict[str, list[str]] = {
+        "case_refs": [_host_ref("case", case.case_id) for case in protected],
+        "family_refs": sorted({_host_ref("family", case.family_id) for case in protected}),
+        "prompt_digests": [
+            hashlib.sha256(_host_json(_host_messages(case))).hexdigest() for case in protected
+        ],
+    }
+    seen_prompts = set(membership["prompt_digests"])
+    rows: list[dict[str, object]] = []
+    for example in development:
+        if not example.answer.strip():
+            raise EveRefusal("missing_case_family_or_answer")
+        messages = _host_messages(example.case)
+        prompt = hashlib.sha256(_host_json(messages)).hexdigest()
+        if prompt in seen_prompts:
+            raise EveRefusal("duplicate_or_protected_training_example")
+        seen_prompts.add(prompt)
+        rows.append(
+            {
+                "case_ref": _host_ref("case", example.case.case_id),
+                "family_ref": _host_ref("family", example.case.family_id),
+                "messages": messages,
+                "answer": example.answer,
+            }
+        )
+    check_egress(run.inputs.key, "fit_payload", rows)
+    check_egress(run.inputs.key, "fit_payload", membership)
+    return _host_json(rows), _host_json(membership)
+
+
+def prepare_host_inputs(config_path: Path) -> dict[str, Any]:
+    """Prepare private trainer files for a frozen benchmark without reserving or starting a job."""
+    run = _open(config_path)
+    plan = _plan(run)
+    if len(plan.rows) > plan.intent.bound.maximum_rows:
+        raise EveRefusal("invalid_eve_host_input_count")
+    development, protected = _host_payloads(run)
+    if max(len(development), len(protected)) > _MAX_BYTES:
+        raise EveRefusal("invalid_eve_host_input_size")
+    development_sha256 = hashlib.sha256(development).hexdigest()
+    protected_sha256 = hashlib.sha256(protected).hexdigest()
+    intent = replace(plan.intent, development_digest=development_sha256, fields=HOST_FIELDS)
+    # Use the same live grant, field, benchmark and price checks as dispatch preparation.
+    # This command's reference backend provides qualification fixtures only.
+    run.preflight.prepare(TRAINING_ACTOR, intent)
+    output = run.config.directory / HOST_INPUTS
+    _private_dir(output)
+    for checksum, data in ((development_sha256, development), (protected_sha256, protected)):
+        _write_private_bytes(output / f"{checksum}.json", data)
+    return {
+        "schema_version": RESULT,
+        "status": "host_inputs_prepared",
+        "benchmark_manifest_digest": run.manifest.digest,
+        "connector_intent_digest": intent_digest(intent),
+        "development_sha256": development_sha256,
+        "protected_sha256": protected_sha256,
+        "development_rows": len(plan.rows),
+    }
+
+
 def _fit(run: _Run) -> tuple[dict[str, Any], tuple[mc.JobReceipt, mc.Candidate] | None]:
     """Dispatch the one authorized fit, or report a zero fit with its reason."""
     before = run.backend.executions()
@@ -630,15 +722,19 @@ class _Parser(argparse.ArgumentParser):
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _Parser(description="Run the registered EVE task on the customer worker.")
-    parser.add_argument("command", choices=("run", "stage"))
+    parser.add_argument("command", choices=("run", "stage", "prepare-host-inputs"))
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--verdict", type=Path)
     try:
         args = parser.parse_args(argv)
-        if args.command == "run":
+        if args.command != "stage":
             if args.verdict is not None:
                 raise EveRefusal("invalid_worker_arguments")
-            result = execute_run(args.config)
+            result = (
+                execute_run(args.config)
+                if args.command == "run"
+                else prepare_host_inputs(args.config)
+            )
             code = 0
         else:
             if args.verdict is None or not args.verdict.is_absolute():
