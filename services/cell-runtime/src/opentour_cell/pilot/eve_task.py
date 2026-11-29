@@ -302,6 +302,24 @@ def render_context(case: EveCase) -> str:
     return "\n".join(f"[{p.passage_id}] {p.text}" for p in case.context)
 
 
+def host_fit_json(value: object) -> bytes:
+    # Match the installed trainer's prompt fingerprint even for non-ASCII evidence.
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+
+
+def host_fit_messages(case: EveCase) -> list[dict[str, str]]:
+    return [
+        dict(role="system", content="Answer using only the supplied evidence."),
+        dict(role="user", content=f"Evidence: {render_context(case)}\nQuestion: {case.question}"),
+    ]
+
+
+def host_fit_ref(kind: str, identifier: str) -> str:
+    if not identifier.strip():
+        raise EveRefusal("missing_case_family_or_answer")
+    return hashlib.sha256(canonical([kind, identifier])).hexdigest()
+
+
 def development_rows(partition: Partition) -> tuple[Mapping[str, object], ...]:
     """Map verified development examples to the text-generation format with completion masking."""
     if not partition.development:
