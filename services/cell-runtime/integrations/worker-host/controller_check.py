@@ -1,13 +1,20 @@
 """Read current native enrollment as the service identity before activating the controller."""
 
+from __future__ import annotations
+
 import json
 import os
 import re
 import sys
 from importlib import metadata
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from opentour_cell.pilot.slack_adapter import Settings
 
 WORKER_DATA = Path("/var/lib/opentour-worker")
+PUBLIC_TRAINING_REGISTRY = "public-eve-rehearsal-training-issuers"
 
 
 def runtime(release: Path) -> None:
@@ -70,6 +77,17 @@ def pin_customer(directory: Path, engagement: str, fingerprint: str) -> dict[str
     }
 
 
+def check_delivery(registry_id: str, config: Settings) -> None:
+    if registry_id == PUBLIC_TRAINING_REGISTRY and (
+        config.explicit_recipient
+        or config.approval_requests
+        or config.zapier
+        or config.zapier_destination_sha256
+        or os.getenv("OPENTOUR_ZAPIER_HOOK_URL")
+    ):
+        raise ValueError("training_only_delivery_configured")
+
+
 def check() -> None:
     release = Path(__file__).resolve().parents[2]
     runtime(release)
@@ -103,6 +121,8 @@ def check() -> None:
         raise ValueError("reviewer_unavailable")
     if signed_records.APPROVED_ROOT_PIN_SHA256 is None:
         raise ValueError("unapproved_root")
+    root_pin, _ = signed_records._load_root_pin()
+    check_delivery(root_pin.registry_id, config)
     scan = eve_scan.open_eve_scan_service(
         directory, config.organization, config.team, config.channel
     )

@@ -365,6 +365,33 @@ def test_service_uses_enrolled_venv_and_hash_locked_dependencies(tmp_path, monke
         controller.runtime(release)
 
 
+@pytest.mark.parametrize(
+    "setting",
+    ["explicit_recipient", "approval_requests", "zapier", "zapier_destination_sha256", "hook"],
+)
+def test_training_registry_refuses_delivery_configuration(monkeypatch, setting):
+    from types import SimpleNamespace
+
+    controller = load("controller_check")
+    monkeypatch.delenv("OPENTOUR_ZAPIER_HOOK_URL", raising=False)
+    config = SimpleNamespace(
+        explicit_recipient=False,
+        approval_requests=False,
+        zapier=False,
+        zapier_destination_sha256="",
+    )
+    controller.check_delivery(controller.PUBLIC_TRAINING_REGISTRY, config)
+    if setting == "hook":
+        monkeypatch.setenv("OPENTOUR_ZAPIER_HOOK_URL", "configured")
+    elif setting == "zapier_destination_sha256":
+        config.zapier_destination_sha256 = "a" * 64
+    else:
+        setattr(config, setting, True)
+    with pytest.raises(ValueError, match="training_only_delivery_configured"):
+        controller.check_delivery(controller.PUBLIC_TRAINING_REGISTRY, config)
+    controller.check_delivery("generated-standard-registry", config)
+
+
 def qualified_real_runtime_and_dependency_hold(release):
     """Offline Linux qualification invoked explicitly with a disposable staged release and venv."""
     root = release.parent.parent
