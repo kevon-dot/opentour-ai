@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import sqlite3
 import time
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -67,6 +68,7 @@ def proposal():
             "workspace": "generated-team",
             "channel": "generated-channel",
             "workflow": "generated-workflow",
+            "authority_revision": "7" * 64,
         },
         {
             "source_revision": "1" * 64,
@@ -277,7 +279,18 @@ def test_reserve_rechecks_before_sealing_and_calls_only_fixed_reservation(
     monkeypatch.setattr(ea, "reservation_dispatcher", gate)
     publish = Mock()
     monkeypatch.setattr(entry.lr, "publish_plan", publish)
-    factory = Mock()
+    residual = entry.ResidualBinding(
+        item.intake_revision,
+        item.authority_revision,
+        grant.spec["source_snapshot"],
+        grant.spec["scan_generation"],
+        item.dispatch.evaluation_revision,
+        grant.spec["development_sha256"],
+        grant.spec["protected_sha256"],
+        grant.spec["host_ref"],
+        grant.spec["image_id"],
+    )
+    factory = Mock(return_value=entry.Admission(port, residual))
     with pytest.raises(entry.ReservationHeld, match="eve_preparation_changed"):
         entry.reserve(tmp_path, Mock(side_effect=[item, changed]), factory)
     publish.assert_not_called()
@@ -290,7 +303,7 @@ def test_reserve_rechecks_before_sealing_and_calls_only_fixed_reservation(
     publish.assert_not_called()
     signed.side_effect = None
     assert entry.reserve(tmp_path, lambda: item, factory) == port.reserve_only.return_value
-    publish.assert_called_once_with(tmp_path, item.plan)
+    publish.assert_called_once_with(tmp_path, item.plan, replace_existing=False)
     port.reserve_only.assert_called_once_with(
         item.dispatch,
         client="public-eve-reservation",
@@ -298,6 +311,13 @@ def test_reserve_rechecks_before_sealing_and_calls_only_fixed_reservation(
         expected_id=grant.reservation_ref,
     )
     port.advance.assert_not_called()
+    publish.reset_mock()
+    port.reserve_only.reset_mock()
+    factory.return_value = entry.Admission(port, replace(residual, protected_sha256="9" * 64))
+    with pytest.raises(entry.ReservationHeld, match="eve_authenticated_residual_scope_changed"):
+        entry.reserve(tmp_path, lambda: item, factory)
+    publish.assert_not_called()
+    port.reserve_only.assert_not_called()
 
 
 def test_exact_grant_checks_independent_full_payload(tmp_path, proposal, monkeypatch):
@@ -314,3 +334,50 @@ def test_exact_grant_checks_independent_full_payload(tmp_path, proposal, monkeyp
     assert entry._exact_grant(tmp_path, item) == ea.parse_grant(item.spend, time.time())
     verifier.assert_called_with(b"generated-registry")
     verify.assert_called_with(b"generated-signed-record", entry.sr.SPEND_MANDATE_PURPOSE)
+
+
+def test_existing_watcher_reads_do_not_create_or_repair_scan_state(tmp_path):
+    directory = tmp_path.resolve()
+    directory.chmod(0o700)
+    args = (directory, "generated-tenant", "generated-team", "generated-channel")
+    storage = directory / "eve-discovery"
+    with pytest.raises(FileNotFoundError):
+        entry.EveScanService(*args, existing_only=True)
+    assert not storage.exists()
+    storage.mkdir(mode=0o700)
+    service = entry.EveScanService(*args, existing_only=True)
+    path = storage / "scan.sqlite3"
+    with pytest.raises(ValueError, match="eve_scan_unavailable"), service.read_db():
+        pytest.fail("a missing DB was opened")
+    assert not path.exists()
+
+    path.touch(mode=0o600)
+    with sqlite3.connect(path) as connection:
+        connection.execute("CREATE TABLE invalid_fixture(v TEXT)")
+    prior = path.read_bytes()
+    with pytest.raises(sqlite3.OperationalError), service.read_db() as connection:
+        service.existing_row(connection, "absent")
+    assert path.read_bytes() == prior
+
+    with sqlite3.connect(path) as connection:
+        connection.execute("CREATE TABLE watch(binding TEXT PRIMARY KEY)")
+    prior = path.read_bytes()
+    with pytest.raises(ValueError, match="eve_scan_unavailable"), service.read_db() as connection:
+        service.existing_row(connection, "absent")
+    assert path.read_bytes() == prior
+    assert [item.name for item in storage.iterdir()] == [path.name]
+
+
+def test_second_plan_cannot_replace_a_sealed_current_plan(tmp_path, proposal, monkeypatch):
+    directory = tmp_path.resolve()
+    directory.chmod(0o700)
+    item = entry._prepare_request(*proposal)
+    newer = replace(item.plan, source_revision="9" * 64)
+    monkeypatch.setattr(entry.lr, "_key", Mock(return_value="2" * 64))
+    path = entry.lr.plan_record_path(directory, item.plan.tenant, item.plan.workflow_ref)
+    assert entry.lr.publish_plan(directory, item.plan, replace_existing=False) == item.plan.plan_ref
+    before = path.read_bytes()
+    assert entry.lr.publish_plan(directory, item.plan, replace_existing=False) == item.plan.plan_ref
+    with pytest.raises(entry.lr.LearningRunError, match="published_learning_plan_conflict"):
+        entry.lr.publish_plan(directory, newer, replace_existing=False)
+    assert before == path.read_bytes()

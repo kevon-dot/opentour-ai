@@ -67,6 +67,29 @@ class Prepared:
     plan: lr.LearningPlan
     dispatch: fd.DispatchRequest
     spend: dict[str, Any]
+    intake_revision: str
+    authority_revision: str
+
+
+@dataclass(frozen=True)
+class ResidualBinding:
+    """Projection of the independently authenticated current OPE-562 result."""
+
+    intake_revision: str
+    authority_revision: str
+    source_revision: str
+    generation: int
+    evaluation_revision: str
+    development_sha256: str
+    protected_sha256: str
+    host_ref: str
+    image_id: str
+
+
+@dataclass(frozen=True)
+class Admission:
+    dispatcher: fd.FitDispatcher
+    residual: ResidualBinding
 
 
 @dataclass(frozen=True)
@@ -196,8 +219,8 @@ def _native_source(
             _, source_grant = source_intake._verified_marker(store, intake_revision)
             ledger, source = source_intake._delegated_run(store, source_grant)
             native = ledger.dispatch_authority(MANDATE, source["run_id"], actor=source["delegate"])
-            with service.db() as db:
-                row = service.row(db, discovery)
+            with service.read_db() as db:
+                row = service.existing_row(db, discovery["binding"])
                 _need(
                     row["state"] == "watching"
                     and row["source"] == source["source_revision"]
@@ -337,7 +360,7 @@ def _prepare_request(
         "reservation": reservation,
     }
     ea.parse_grant(spend, now)
-    return Prepared(plan, request, spend)
+    return Prepared(plan, request, spend, draft["intake_revision"], discovery["authority_revision"])
 
 
 def prepare(
@@ -347,7 +370,7 @@ def prepare(
     pin, _ = sr._load_root_pin()
     _need(pin.registry_id == REGISTRY, "eve_training_only_root_required")
     draft = _draft(strict_json(_read(draft_path, 32768)))
-    service = EveScanService(directory, organization, workspace, channel)
+    service = EveScanService(directory, organization, workspace, channel, existing_only=True)
     context = _native_source(directory, service, owner, draft["intake_revision"])
     _checked_inputs(directory, draft, context.development_count)
     registry_path = directory / "eve-registry.json"
@@ -380,12 +403,27 @@ def _exact_grant(directory: Path, item: Prepared) -> ea.Grant:
 def reserve(
     directory: Path,
     current: Callable[[], Prepared],
-    dispatcher: Callable[[Prepared], fd.FitDispatcher],
+    installed_admission: Callable[[Prepared], Admission],
 ) -> fd.DispatchStatus:
     """Use only a trusted installed admission port. The signed proposal is a separate input."""
     item = current()
     grant = _exact_grant(directory, item)
-    port = ea.reservation_dispatcher(dispatcher(item), item.dispatch)
+    admission = installed_admission(item)
+    _need(isinstance(admission, Admission), "eve_native_admission_port_unavailable")
+    spec = grant.spec
+    expected_residual = ResidualBinding(
+        item.intake_revision,
+        item.authority_revision,
+        spec["source_snapshot"],
+        spec["scan_generation"],
+        item.dispatch.evaluation_revision,
+        spec["development_sha256"],
+        spec["protected_sha256"],
+        spec["host_ref"],
+        spec["image_id"],
+    )
+    _need(admission.residual == expected_residual, "eve_authenticated_residual_scope_changed")
+    port = ea.reservation_dispatcher(admission.dispatcher, item.dispatch)
     mandates = port.mandates
     _need(
         getattr(mandates, "directory", None) == directory
@@ -395,7 +433,10 @@ def reserve(
     )
     _need(current() == item, "eve_preparation_changed")
     _exact_grant(directory, item)
-    lr.publish_plan(directory, item.plan)
+    try:
+        lr.publish_plan(directory, item.plan, replace_existing=False)
+    except lr.LearningRunError as error:
+        raise ReservationHeld("eve_current_plan_conflict") from error
     # OPE-563 reserve-only path checks current scope, source, plan and signatures inside the
     # transactional charge. The same key replay returns its existing row without new charges.
     return port.reserve_only(
@@ -409,7 +450,7 @@ def reserve(
 def main(
     argv: Sequence[str] | None = None,
     *,
-    installed_admission: Callable[[Prepared], fd.FitDispatcher] | None = None,
+    installed_admission: Callable[[Prepared], Admission] | None = None,
 ) -> int:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("action", choices=("prepare", "reserve"))

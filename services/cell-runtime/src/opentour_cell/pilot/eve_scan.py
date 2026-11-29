@@ -36,13 +36,32 @@ def _need(value: object) -> None:
 
 
 class EveScanService:
-    def __init__(self, directory: Path, organization: str, workspace: str, channel: str) -> None:
+    def __init__(
+        self,
+        directory: Path,
+        organization: str,
+        workspace: str,
+        channel: str,
+        *,
+        existing_only: bool = False,
+    ) -> None:
         _private_directory(directory)
         self.directory, self.organization = directory, organization
         self.workspace, self.channel = workspace, channel
         self.storage = directory / "eve-discovery"
-        self.storage.mkdir(mode=0o700, exist_ok=True)
+        if not existing_only:
+            self.storage.mkdir(mode=0o700, exist_ok=True)
         _private_directory(self.storage)
+
+    @contextmanager
+    def read_db(self) -> Iterator[sqlite3.Connection]:
+        """Inspect an existing watcher without changing the database or its schema."""
+        from opentour_cell.pilot.receipt_recovery import _open_db
+
+        with _open_db(self.storage / "scan.sqlite3") as db:
+            _need(db is not None)
+            assert db is not None
+            yield db
 
     @contextmanager
     def db(self) -> Iterator[sqlite3.Connection]:
@@ -200,8 +219,8 @@ class EveScanService:
             )
         )
         binding = self.binding(grant)
-        with self.db() as db:
-            row = self.row(db, {"binding": binding})
+        with self.db() if claim else self.read_db() as db:
+            row = self.existing_row(db, binding)
             source = spec.get("source_snapshot")
             _need(
                 row["state"] == "watching"
@@ -224,7 +243,12 @@ class EveScanService:
     @staticmethod
     def row(db: sqlite3.Connection, grant: dict[str, Any]) -> sqlite3.Row:
         db.execute("INSERT OR IGNORE INTO watch(binding) VALUES(?)", (grant["binding"],))
-        row = db.execute("SELECT * FROM watch WHERE binding=?", (grant["binding"],)).fetchone()
+        return EveScanService.existing_row(db, grant["binding"])
+
+    @staticmethod
+    def existing_row(db: sqlite3.Connection, binding: str) -> sqlite3.Row:
+        row = db.execute("SELECT * FROM watch WHERE binding=?", (binding,)).fetchone()
+        _need(isinstance(row, sqlite3.Row))
         assert isinstance(row, sqlite3.Row)
         return row
 

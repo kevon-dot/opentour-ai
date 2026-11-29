@@ -31,7 +31,8 @@ The input must be a regular owner-only JSON file under an owner-only directory. 
 | `issued_at`, `not_after`, `starts_at`, `deadline` | Exact signing window as UTC datetime strings and exact host window as whole epoch seconds. |
 | `max_cents`, `hourly_cents`, `max_rows` | Approved all-in USD ceiling, hourly price in cents and row limit. The ceiling is at most 1,000 cents and the cumulative worker window is at most 14,400 seconds. |
 
-The command rehashes the private trainer files. It checks that their case, family and prompt
+The command reads the existing watcher without creating or repairing scan state. It rehashes the
+private trainer files and checks that their case, family and prompt
 references do not overlap the protected split. It derives the native plan, reservation and
 dispatch intent identity. It writes one unsigned `eve-reservation-spend-request.json` beside the
 draft. To review a changed intent, use a fresh owner-only review directory. An unchanged replay
@@ -45,19 +46,25 @@ request before issuing the exact native spend envelope `eve-spend-mandate.json`.
 
 The installer must connect the current authorized OPE-417 evaluation and OPE-506 observed model
 connector before enabling `reserve`. The worker-owned entry receives a trusted factory for the
-prepared native request. The factory must provide an OPE-418 `FitDispatcher` with the same site's
+prepared native request. The factory returns an `Admission` with a `ResidualBinding` derived
+from the verified OPE-562 result. This binding pins the intake and authority revisions, source
+and scan generation, residual evaluation revision, development and protected file hashes, host
+and trainer image. A missing or mismatched binding holds the reservation.
+
+The same factory provides an OPE-418 `FitDispatcher` with the same site's
 `MandateFitLedger`, an `EligibilitySource` backed by the verified current EVE development
 residual, a scoped `AdmittedSnapshot` projection of current source, evidence and documentation
 revisions, and the qualified `Preflight` connector and grant lookup. The eligibility source must
 expose the actual native `fit_eligible` receipt, including its exact model, recipe and capability
 reference, and recheck eligibility against the current snapshot and mandate. Connector evidence
-must identify the exact qualified EVE host, model and recipe and return a current enforceable all-in estimate within the
-independently signed bound.
+must identify the exact qualified EVE host, model and recipe and return a current enforceable
+all-in estimate within the independently signed bound.
 
 The existing EVE capture and assessment output is labelled generated. It establishes a
 development handoff and a measured-output shape. An unsigned assessment, a self-digest or a
 caller-supplied claim cannot supply the current production admission port. With that port
 configured, reservation publishes a sealed plan through the native producer and reuses the
-checked reserve-only path. A stable operation key yields the same native reservation while its
-authority is current. The separate private **Approve and train** action remains the only start
-path for this installed worker.
+checked reserve-only path. Its plan install allows initial publication and an identical retry.
+A different existing sealed plan stays intact and holds the new admission. A stable operation
+key yields the same native reservation while its authority is current. The separate private
+**Approve and train** action remains the only start path for this installed worker.

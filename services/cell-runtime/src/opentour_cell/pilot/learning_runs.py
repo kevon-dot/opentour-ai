@@ -1879,14 +1879,16 @@ def _write_private(path: Path, value: Json, *, replace: bool = True) -> None:
             os.unlink(temporary)
 
 
-def publish_plan(directory: Path, plan: LearningPlan) -> str:
-    """Trusted worker-side producer: seal the current plan for one workflow."""
+def publish_plan(directory: Path, plan: LearningPlan, *, replace_existing: bool = True) -> str:
+    """Seal the current plan, optionally allowing only initial publish or identical replay."""
     key = _key(directory)
     body = plan.document()
-    _write_private(
-        plan_record_path(directory, plan.tenant, plan.workflow_ref),
-        {"plan": body, "seal_sha256": _seal(key, body)},
-    )
+    path = plan_record_path(directory, plan.tenant, plan.workflow_ref)
+    record = {"plan": body, "seal_sha256": _seal(key, body)}
+    try:
+        _write_private(path, record, replace=replace_existing)
+    except FileExistsError:
+        _need(_read_private(path, MAX_RECORD_BYTES) == record, "published_learning_plan_conflict")
     return plan.plan_ref
 
 
