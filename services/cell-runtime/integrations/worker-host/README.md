@@ -23,6 +23,16 @@ find /opt/opentour/python /opt/opentour/pilot-venv \( -type d -o -type f \) -exe
 
 The executable verifies the embedded ZIP, its complete file inventory and its release identity. It stages a root-owned, content-addressed copy under `/opt/opentour/pilot-releases`. The first run prints the owner of each missing prerequisite and exits 2 while the worker is held. `doctor` repeats the checks. `version` prints the launcher digest and worker source commit. `install` stages code for the custodians without starting a service.
 
+At first engagement setup, the platform custodian supplies the release with the approved public root pin and the root-signed issuer registry. The customer owner keeps their signing key, co-signs the enrolment with the operator custodian, retains a copy, and confirms the SHA-256 of their public key with the installer over an independent channel. The operator obtains the engagement ID and confirmed fingerprint from that exchange.
+
+Stage the root-signed registry as `pilot-issuer-registry.json` and the co-signed enrolment as `pilot-customer-enrolment.json` under `/var/lib/opentour-worker/`. Both must be single-link regular files owned by `opentour-worker` with mode 0600. On a new host, provision the separate `/var/lib/opentour-antirollback` directory with the ownership and mode in the table below before first start. Preserve an existing trust-state directory. The installer passes the two confirmed values on the first start.
+
+```sh
+./opentour-pilot start --engagement "$ENGAGEMENT" --confirmed-owner-key-sha256 "$OWNER_KEY_SHA256"
+```
+
+The worker checks the exact enrolment before pinning it. The receipt reports the public fingerprint and anchor revision. Its presence confirms the pin even when another startup prerequisite holds. An identical, current initial enrolment can be retried. Use plain `./opentour-pilot start` for normal reconnects and after key rotation. Rotation follows the separate previous-key and new-key ceremony.
+
 The named workspace admin connects the existing private app using the shipped [Slack setup guide](../slack/README.md). Its worker config is `/var/lib/opentour-worker/slack.json`. The approved secret store supplies the normal Socket Mode tokens to the existing Slack process. Keep those tokens out of the installation record. Privately record the existing systemd unit name on one line in the root-owned file `/etc/opentour-worker/slack-unit`. That unit must run `/opt/opentour/pilot-venv/bin/python -I -B "$RELEASE/opentour-slack.pyz" slack /var/lib/opentour-worker/slack.json` as `opentour-worker`. It can append the enrolled `--auto-flush-zapier` option. Keep the venv tree root-owned and remove group and other write access from its files and directories. The launcher checks the named unit's executable, file and arguments. The workspace admin opens the approved Slack App Home for guided setup and confirms the private heartbeat. Provisioning a persistent Slack credential service requires the custodian's approved mechanism.
 
 Stage the separately owned health identity, worker volume, runtime, site environment, source/correction grants and engagement ledger using the host instructions below. The source and engagement custodians supply the signed discovery scope, current native mandate, reviewer enrollment and sealed live grant with `engagement_ledger_required: true`. The service-identity preflight uses the installed native guards. A worker build reporting `platform_root_pin_bundled: false` requires a new release from the platform custodian.
@@ -126,12 +136,12 @@ A restorable worker snapshot is a copy of the quiescent volume `/var/lib/opentou
 | `/etc/opentour-worker/site.env` | root:root 0600 | Organization and numeric runtime path |
 | `/etc/opentour-worker/cycle.env` | root:root 0600 | Workplace reader credentials |
 | `/etc/opentour-health` | root:opentour-health 0750 | Health manifest, TLS chain and key, health credential |
-| `/var/lib/opentour-antirollback` | opentour-worker:opentour-worker 0700 | Reserved for anti-rollback state; not yet written (OPE-566) |
+| `/var/lib/opentour-antirollback` | opentour-worker:opentour-worker 0700 | Highest verified registry revision and accepted engagement anchors |
 | `/var/lib/opentour-worker/.opentour-staging` | root:root 0700 | Staging copy, previous base and held base; in the volume, never in a snapshot |
 | `/opt/opentour` | root:root 0755 | Interpreter, releases, current link, numeric runtime, offline staging |
 | `/var/lib/opentour-worker/model-base` | root:root 0555, files 0444 | Verified base model, re-staged rather than restored |
 
-Both worker units create `/var/lib/opentour-antirollback` as a second systemd state directory. It is reserved for the worker's anti-rollback state: the highest verified issuer-registry revision and each engagement's pinned customer anchor. Nothing writes it yet. The authority-record verifier (OPE-566) defines its format. Never copy it into a snapshot, never restore it, and never reset it during an upgrade or revert. The health unit cannot read it.
+Both worker units use `/var/lib/opentour-antirollback` as a separate systemd state directory. The authority-record verifier writes the registry and per-engagement anchor history there. Never copy it into a snapshot, restore it, or reset it during an upgrade or revert. The health unit cannot read it.
 
 Stop the cycle unit, the managed worker and all writers and admission clients. Copy the volume without model-base and .opentour-staging to a private encrypted fallback, keeping owner and permissions. Before restoring, run:
 

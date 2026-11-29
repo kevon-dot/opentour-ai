@@ -1,10 +1,13 @@
 """Read current native enrollment as the service identity before activating the controller."""
 
+import json
 import os
 import re
 import sys
 from importlib import metadata
 from pathlib import Path
+
+WORKER_DATA = Path("/var/lib/opentour-worker")
 
 
 def runtime(release: Path) -> None:
@@ -34,12 +37,51 @@ def runtime(release: Path) -> None:
         raise ValueError("controller_dependencies_unavailable")
 
 
+def pin_customer(directory: Path, engagement: str, fingerprint: str) -> dict[str, object]:
+    """Match the owner's out-of-band confirmation before the verifier can write an anchor."""
+    from opentour_cell.pilot import signed_records
+    from opentour_cell.pilot.repair_bundle import _read
+    from opentour_journal.models import strict_json
+
+    if (
+        not engagement.strip()
+        or len(engagement) > 256
+        or not re.fullmatch(r"[0-9a-f]{64}", fingerprint)
+    ):
+        raise ValueError("invalid_customer_confirmation")
+    enrolment = _read(directory / "pilot-customer-enrolment.json", signed_records.MAX_CONFIG_BYTES)
+    envelope = strict_json(enrolment)
+    payload = envelope.get("payload") if isinstance(envelope, dict) else None
+    key = payload.get("customer_key") if isinstance(payload, dict) else None
+    if (
+        not isinstance(payload, dict)
+        or payload.get("engagement_id") != engagement
+        or not isinstance(key, dict)
+        or key.get("public_key_sha256") != fingerprint
+    ):
+        raise ValueError("customer_confirmation_mismatch")
+    registry = _read(directory / "pilot-issuer-registry.json", signed_records.MAX_CONFIG_BYTES)
+    # Pin the same immutable bytes that passed the confirmation check. The verifier authenticates
+    # both signatures, the declared public-key digest, consent scope and current registry.
+    anchor = signed_records.PilotVerifier(registry).pin_customer_anchor(enrolment)
+    return {
+        "anchor_revision": anchor.anchor_revision,
+        "public_key_sha256": anchor.public_key_sha256,
+    }
+
+
 def check() -> None:
     release = Path(__file__).resolve().parents[2]
     runtime(release)
     if sys.argv[1:] == ["--runtime"]:
         return
     sys.path.insert(0, str(release / "opentour-slack.pyz"))
+    directory = WORKER_DATA
+    if sys.argv[1:2] == ["--pin-customer"]:
+        if len(sys.argv) != 4 or os.getuid() == 0:
+            raise ValueError("worker_enrolment_required")
+        print(json.dumps(pin_customer(directory, sys.argv[2], sys.argv[3]), sort_keys=True))
+        return
     from opentour_cell.pilot import autonomous_cycle, eve_scan, signed_records
     from opentour_cell.pilot.intake_mcp import IntakePrincipal
     from opentour_cell.pilot.live_authority import PrivateLiveAuthority
@@ -49,7 +91,6 @@ def check() -> None:
 
     if __version__ != "3.47.0":
         raise ValueError("unsupported_slack_sdk")
-    directory = Path("/var/lib/opentour-worker")
     config = Settings.load(directory / "slack.json")
     if (
         config.directory != directory
