@@ -53,7 +53,7 @@ class Authority:
             return None
         return run_ref(grant.reservation_ref, grant.spec)
 
-    def claim(self, grant):
+    def claim(self, grant, *, pending_admission=True):
         assert self.lock and grant is self.grant
         self.claim_calls.append(grant.reservation_ref)
         version = digest(grant.spec)

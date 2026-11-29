@@ -1,5 +1,6 @@
 """Generated issuer, native reservation and control-worker witnesses for one bounded EVE fit."""
 
+import json
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -8,16 +9,20 @@ from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
-from opentour_cell.pilot import autonomous_cycle, cycle_worker
+from opentour_cell.pilot import autonomous_cycle, cycle_worker, source_intake
 from opentour_cell.pilot import eve_authority as ea
 from opentour_cell.pilot import fit_dispatch as fd
 from opentour_cell.pilot import learning_runs as lr
 from opentour_cell.pilot import signed_records as sr
 from opentour_cell.pilot.eve_exchange import Exchange, digest, run_ref
+from opentour_cell.pilot.eve_learning_service import EveLearningService
 from opentour_cell.pilot.mandate_fit_ledger import MandateFitLedger
 from opentour_cell.pilot.slack_adapter import Journal, _json
 from test_learning_runs import OWNER, Site
 from test_signed_records import Kit, kit, sign, stamp  # noqa: F401
+from test_source_intake import Sample
+
+_TRAINING_ATTESTATION = "att-2222222222222222"
 
 
 def private(path: Path, value: bytes):
@@ -27,9 +32,10 @@ def private(path: Path, value: bytes):
 
 @pytest.fixture
 def approved(tmp_path, kit: Kit, request):  # noqa: F811
-    site = Site(tmp_path)
-    site.authorize(ea.SELECTION_FILE.removesuffix(".json"))
     fixture = getattr(request, "param", ("source-v1", "source-v1"))
+    public_intake = len(fixture) == 4 and fixture[3]
+    site = Site(tmp_path, **({"tenant": "generated-co"} if public_intake else {}))
+    site.authorize(ea.SELECTION_FILE.removesuffix(".json"))
     plan_source, reserved_source = fixture[:2]
     plan = replace(site.plan(plan_source), model_route_ref="eve-24b-qlora")
     site.publish(plan)
@@ -93,6 +99,22 @@ def approved(tmp_path, kit: Kit, request):  # noqa: F811
             "maximum_rows": 12,
         },
     }
+    if public_intake:
+        spec.update(scan_generation=1, source_snapshot=plan_source)
+        sample = Sample(site.directory)
+        sample.g.update(
+            workflow=spec["workflow"],
+            dataset_id=spec["dataset"],
+            owner_id=OWNER,
+            training_attestation=_TRAINING_ATTESTATION,
+        )
+        for row in sample.t + sample.o:
+            row["workflow"] = spec["workflow"]
+        sample.save()
+        frozen = sample.freeze(sample.confirmation())
+        record.update(
+            eve_intake_revision=frozen["intake_revision"], eve_proposal_digest=digest(spec)
+        )
     if len(fixture) == 2 or fixture[2]:
         ledger.reserve(record, client="fixture", operation_key="fixture", recheck=lambda _: None)
     payload = {
@@ -453,8 +475,6 @@ def test_concurrent_receipts_cannot_move_same_generation_backwards(tmp_path):
 
 
 def test_public_slack_claim_rechecks_committed_source_authority(tmp_path, monkeypatch):
-    from opentour_cell.pilot import source_intake
-
     spec = {
         "engagement_id": ea.PUBLIC_EVE_ENGAGEMENT,
         "tenant": "generated-tenant",
@@ -505,3 +525,84 @@ def test_public_slack_claim_rechecks_committed_source_authority(tmp_path, monkey
     record["eve_intake_revision"] = "8" * 64
     current.return_value["dataset_id"] = spec["dataset"]
     assert authority._reservation(grant, read_only=True)[1].record == record
+
+
+@pytest.mark.parametrize("approved", [("a" * 64, "a" * 64, True, True)], indirect=True)
+@pytest.mark.parametrize("change", ["current", "withdrawn", "replaced"])
+def test_public_slack_retry_rechecks_unadmitted_intake(approved, monkeypatch, change):
+    site, _, ledger, authority, payload = approved
+    spec = payload["reservation"]
+    scope = ea.scope_from(spec)
+    reservation = spec["reservation_ref"]
+    # Use the public check for a generated engagement; the scan guard has its own fixtures.
+    monkeypatch.setattr(ea, "PUBLIC_EVE_ENGAGEMENT", site.engagement)
+    monkeypatch.setattr(authority, "_check_scan", Mock())
+    journal = Journal(
+        site.directory / "slack-pilot.sqlite3",
+        _json([scope.organization, scope.workspace, "AAPP", spec["channel"], str(site.directory)]),
+    )
+    exchange = Exchange(site.directory / "eve-exchange")
+    service = EveLearningService(authority, exchange, site.directory, spec["channel"])
+    click = journal.opaque(
+        "learning_start",
+        [scope.__dict__, spec["plan_ref"], "evaluate_and_improve", digest(spec)],
+    )
+
+    def start():
+        return service.start(scope, spec["plan_ref"], "evaluate_and_improve", click)
+
+    def interrupt(*args, **kwargs):
+        raise OSError("generated interruption before exchange admission")
+
+    assert service.plan(scope).can_improve
+    with monkeypatch.context() as failure:
+        failure.setattr(exchange, "admit", interrupt)
+        with pytest.raises(lr.LearningRunError, match="learning_run_unavailable") as fault:
+            start()
+        assert str(fault.value.__cause__) == "generated interruption before exchange admission"
+    claimed = ledger.get(reservation)
+    assert claimed.execution.stage == fd.Stage.SUBMITTING
+    assert claimed.execution.submissions == 1
+    assert exchange.get(reservation) is None
+
+    if change != "current":
+        if change == "withdrawn":
+            source_intake.withdraw_intake(site.store, _TRAINING_ATTESTATION)
+        else:
+            path = site.directory / "grant.json"
+            grant = json.loads(path.read_bytes())
+            grant["dataset_id"] = "generated-replacement"
+            private(path, json.dumps(grant).encode())
+        assert service.plan(scope) is None
+        with pytest.raises(lr.LearningRunError, match="learning_run_unavailable") as denied:
+            start()
+        assert str(denied.value.__cause__) == (
+            "source_training_not_authorized"
+            if change == "withdrawn"
+            else "unverified_source_authority"
+        )
+        assert exchange.get(reservation) is None
+        assert ledger.get(reservation) == claimed
+        return
+
+    assert service.plan(scope).can_improve
+    queued = start()
+    assert start() == queued
+    assert ledger.get(reservation) == claimed
+    source_intake.withdraw_intake(site.store, _TRAINING_ATTESTATION)
+    assert start() == queued
+    assert service.plan(scope).current_run == queued.run_ref
+    assert not service.plan(scope).can_improve
+    row = exchange.get(reservation)
+    assert exchange.observe(row, "running", trainer_id="generated-trainer", step=1, seconds=2)
+
+    def control(action):
+        current = service.status(scope, queued.run_ref)
+        run = journal.opaque("learning_run", [scope.__dict__, queued.run_ref])
+        version = journal.opaque("control", [run, spec["plan_ref"], current.revision, digest(spec)])
+        key = journal.opaque("learning_control", [run + "." + version, action])
+        return service.control(scope, queued.run_ref, action, current.revision, key)
+
+    assert service.status(scope, queued.run_ref).completed_steps == 1
+    assert control("pause").state == "pausing"
+    assert control("stop").state == "stopping"

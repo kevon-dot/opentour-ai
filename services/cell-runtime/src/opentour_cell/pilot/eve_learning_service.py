@@ -188,7 +188,8 @@ class EveLearningService:
             row = self.exchange.get(grant.reservation_ref)
             if row is not None:
                 _status(row, grant.reservation_ref, grant.spec, reviewer=True)
-            self.authority.claim(grant)
+            # A prior ledger claim can survive an interruption before the exchange commits.
+            self.authority.claim(grant, pending_admission=row is None)
             row = self.exchange.admit(
                 grant.reservation_ref, grant.spec, actor=scope.actor, decision_key=key
             )

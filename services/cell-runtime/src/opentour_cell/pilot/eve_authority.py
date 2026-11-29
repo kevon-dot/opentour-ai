@@ -211,7 +211,7 @@ class EveAuthority:
         return _signed_grant(self.directory, read_only=read_only)
 
     def _reservation(
-        self, grant: Grant, *, read_only: bool = False
+        self, grant: Grant, *, read_only: bool = False, pending_admission: bool = False
     ) -> tuple[MandateFitLedger, fd.LedgerEntry]:
         """Bind the Slack request to the dispatcher's existing priced reservation."""
         spec = grant.spec
@@ -222,7 +222,7 @@ class EveAuthority:
             raise ValueError("eve_fit_reservation_required")
         _check_record(grant, entry.execution_id, entry.record)
         execution = entry.execution
-        if execution.stage == fd.Stage.RESERVED:
+        if execution.stage == fd.Stage.RESERVED or pending_admission:
             _require_public_intake(self.directory, spec, entry.record.get("eve_intake_revision"))
         if (
             (not read_only and execution.charged_minor_units != grant.max_cents)
@@ -251,14 +251,16 @@ class EveAuthority:
 
     def proposed_run(self, grant: Grant) -> str | None:
         """Project a current scanner-bound reservation without claiming it."""
+        if grant.spec["engagement_id"] == PUBLIC_EVE_ENGAGEMENT:
+            self._reservation(grant, read_only=True, pending_admission=True)
         if "scan_generation" not in grant.spec:
             return None
         self._check_scan(grant, claim=False)
         return run_ref(grant.reservation_ref, grant.spec)
 
-    def claim(self, grant: Grant) -> None:
+    def claim(self, grant: Grant, *, pending_admission: bool = True) -> None:
         """Claim one already charged execution after the Slack HMAC has been verified."""
-        ledger, entry = self._reservation(grant)
+        ledger, entry = self._reservation(grant, pending_admission=pending_admission)
         self._check_scan(grant, claim=True)
         if entry.execution.stage == fd.Stage.RESERVED:
             job = run_ref(grant.reservation_ref, grant.spec)
