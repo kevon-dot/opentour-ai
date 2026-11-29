@@ -18,6 +18,22 @@ from test_eve_scan_capture import inference as inference
 from test_eve_scan_capture import site as site
 
 
+def substitute_directory(stage, service, handoff, monkeypatch, destination):
+    original = getattr(cli.scan, stage)
+
+    def substitute(*args):
+        result = original(*args)
+        original_dir = handoff.with_name("original-handoff")
+        handoff.rename(original_dir)
+        if destination == "worker":
+            handoff.symlink_to(service.directory, target_is_directory=True)
+        else:
+            handoff.mkdir(mode=0o700)
+        return result
+
+    monkeypatch.setattr(cli.scan, stage, substitute)
+
+
 def write(path, value):
     path.write_text(json.dumps(value))
     path.chmod(0o600)
@@ -124,6 +140,8 @@ def test_prepare_capture_assess_and_redelivery(command, site, inference, capsys)
         "public_directory",
         "inside_owner",
         "unconfigured",
+        "replace_worker",
+        "replace_sibling",
         "conflict",
         "duplicate_key",
         "malformed_cli",
@@ -166,6 +184,8 @@ def test_unsafe_or_stale_preparation_never_publishes(command, site, capsys, monk
     elif bad == "inside_owner":
         handoff.rename(site.service.directory / "inside")
         args[args.index("--handoff-dir") + 1] = str(site.service.directory / "inside")
+    elif bad.startswith("replace_"):
+        substitute_directory("prepare_current_scan", site.service, handoff, monkeypatch, bad[8:])
     elif bad == "unconfigured":
         monkeypatch.setitem(
             sys.modules,
@@ -187,6 +207,8 @@ def test_unsafe_or_stale_preparation_never_publishes(command, site, capsys, monk
         assert json.loads((handoff / "request.json").read_bytes()) == {"old": "private-sentinel"}
     else:
         assert not (handoff / "request.json").exists()
+        assert not (handoff.with_name("original-handoff") / "request.json").exists()
+        assert not (site.service.directory / "request.json").exists()
 
 
 @pytest.mark.parametrize(
@@ -200,6 +222,8 @@ def test_unsafe_or_stale_preparation_never_publishes(command, site, capsys, monk
         "duplicate_case",
         "malformed_receipt",
         "withdrawal_before_publish",
+        "replace_worker",
+        "replace_sibling",
     ],
 )
 def test_assessment_holds_and_scrubs_diagnostics(
@@ -229,6 +253,8 @@ def test_assessment_holds_and_scrubs_diagnostics(
         key[0]["disputed"] = "false"
     elif bad == "duplicate_case":
         key[0] = key[1]
+    elif bad.startswith("replace_"):
+        substitute_directory("assess_current_scan", site.service, handoff, monkeypatch, bad[8:])
     elif bad == "malformed_receipt":
         (handoff / "capture.json").write_text("{private-sentinel}")
     else:
@@ -245,3 +271,5 @@ def test_assessment_holds_and_scrubs_diagnostics(
     reported = capsys.readouterr()
     assert json.loads(reported.out) == {"state": "held"} and not reported.err
     assert not (handoff / "assessment.json").exists()
+    assert not (handoff.with_name("original-handoff") / "assessment.json").exists()
+    assert not (site.service.directory / "assessment.json").exists()
