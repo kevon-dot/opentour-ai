@@ -45,17 +45,18 @@ The managed workflow inspects grant metadata without opening protected answers. 
 
 ## Freeze the current public EVE scan
 
-After **Start scan** finishes, run the source command as the installed worker identity with
-the active Watching generation and source revision. The public rehearsal's signed owner scope,
+After **Start scan** finishes, run the source command as the installed worker identity.
+The command selects the current Watching scan. The public rehearsal's signed owner scope,
 native source receipt, and separate training consent must still be current.
 
 ```sh
 "$OPENTOUR_WORKER_PYTHON" -I -B "$OPENTOUR_WORKER_KIT/opentour-slack.pyz" source \
   --store "$OPENTOUR_WORKER_DIRECTORY/training.sqlite3" --organization "$OPENTOUR_ORGANIZATION" \
   freeze-public --workspace "$OPENTOUR_SLACK_WORKSPACE" --channel "$OPENTOUR_SLACK_CHANNEL" \
-  --actor "$OPENTOUR_SLACK_OWNER" --scan-generation "$GENERATION" --source-revision "$SOURCE_REVISION"
+  --actor "$OPENTOUR_SLACK_OWNER"
 ```
 
+Use both `--scan-generation` and `--source-revision` to require a particular scan.
 The command returns the committed `intake_revision` for private EVE capture. It preserves
 native development and protected case families. The observed development review supplies the
 generative error evidence. A parked, changed or withdrawn scan holds the freeze.

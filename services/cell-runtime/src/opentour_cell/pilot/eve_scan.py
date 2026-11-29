@@ -243,33 +243,41 @@ class EveScanService:
             ).fetchone()
             _need(claimed is None or claimed[0] == spec["reservation_ref"])
 
-    def _public_freeze_scope(
-        self, actor: str, generation: int, source_revision: str
-    ) -> dict[str, Any]:
+    def _public_freeze_scope(self, actor: str) -> tuple[dict[str, Any], int, str]:
         with self.current(actor, write=False) as scope, self.read_db() as db:
             row = self.existing_row(db, scope["binding"])
+            generation, source_revision = row["generation"], row["source"]
             _need(
                 scope["engagement_id"] == PUBLIC_EVE_ENGAGEMENT
                 and scope["mandate_id"] == PUBLIC_EVE_MANDATE
                 and scope["can_control"]
                 and row["state"] == "watching"
-                and row["generation"] == generation
-                and row["source"] == source_revision
+                and type(generation) is int
+                and generation > 0
+                and isinstance(source_revision, str)
+                and _HEX.fullmatch(source_revision)
                 and row["source_scope"] == scope["discovery_revision"]
                 and row["last_scan"] is not None
                 and row["problem"] is None
             )
-            return scope
+            return scope, generation, source_revision
 
-    def freeze_public_intake(self, actor: str, generation: int, source_revision: str) -> str:
+    def freeze_public_intake(
+        self, actor: str, generation: int | None = None, source_revision: str | None = None
+    ) -> str:
         """Seal the exact admitted public source for an observed development evaluation."""
         from opentour_cell.pilot import source_intake
         from opentour_cell.pilot.intake_mcp import IntakePrincipal
         from opentour_cell.pilot.learning_mandate import LearningMandates
         from opentour_cell.pilot.live_authority import PrivateLiveAuthority
 
-        _need(type(generation) is int and generation > 0 and _HEX.fullmatch(source_revision))
-        scope = self._public_freeze_scope(actor, generation, source_revision)
+        pinned = self._public_freeze_scope(actor)
+        scope, current_generation, current_source = pinned
+        _need(
+            (generation is None and source_revision is None)
+            or (type(generation) is int and (generation, source_revision) == pinned[1:])
+        )
+        generation, source_revision = current_generation, current_source
         handoff = parse_manifest(_read(_handoff_path(self.directory, scope, source_revision), 4096))
         run_id = handoff["run_id"]
         _need(isinstance(run_id, str) and re.fullmatch(r"learning-[0-9a-f]{40}", run_id))
@@ -283,7 +291,7 @@ class EveScanService:
 
         def check_current(data: dict[str, Any]) -> None:
             # The native freeze holds the same engagement write guard as the scan controls.
-            _need(self._public_freeze_scope(actor, generation, source_revision) == scope)
+            _need(self._public_freeze_scope(actor) == pinned)
             delegation = data.get("delegation", {})
             _need(
                 delegation.get("run_id") == run_id

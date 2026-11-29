@@ -385,7 +385,7 @@ def test_installed_public_freeze_emits_native_intake_without_categorical_confirm
 ):
     site, _, _, _, command, admit, _ = public_freeze_scan
     capsys.readouterr()
-    assert source_intake.main(command) == 0
+    assert source_intake.main(command[: command.index("--scan-generation")]) == 0
     frozen = json.loads(capsys.readouterr().out)
     assert set(frozen) == {"intake_revision"}
     proof = source_intake.check_current_intake(
@@ -399,7 +399,7 @@ def test_installed_public_freeze_emits_native_intake_without_categorical_confirm
 
 
 @pytest.mark.parametrize(
-    "change", ["generation", "source", "withdrawal", "scope", "concurrent_park"]
+    "change", ["generation", "source", "partial", "withdrawal", "scope", "concurrent_park"]
 )
 def test_public_freeze_holds_stale_or_unauthorized_native_handoff(
     public_freeze_scan, capsys, monkeypatch, change
@@ -409,6 +409,8 @@ def test_public_freeze_holds_stale_or_unauthorized_native_handoff(
         command[command.index("--scan-generation") + 1] = "2"
     elif change == "source":
         command[-1] = "d" * 64
+    elif change == "partial":
+        del command[-2:]
     elif change == "withdrawal":
         source_intake.withdraw_intake(site.store, sample.g["training_attestation"])
     elif change == "scope":

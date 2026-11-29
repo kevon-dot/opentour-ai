@@ -1014,9 +1014,10 @@ def main(argv: list[str] | None = None) -> int:
             p.add_argument("--output", type=Path, required=True)
             p.add_argument("--confirmation", type=Path)
     public = actions.add_parser("freeze-public")
-    for name in ("workspace", "channel", "actor", "source-revision"):
+    for name in ("workspace", "channel", "actor"):
         public.add_argument("--" + name, required=True)
-    public.add_argument("--scan-generation", type=int, required=True)
+    public.add_argument("--source-revision")
+    public.add_argument("--scan-generation", type=int)
     actions.add_parser("inspect").add_argument("--intake", type=Path, required=True)
     actions.add_parser("withdraw").add_argument("--grant-attestation", required=True)
     args = parser.parse_args(argv)
