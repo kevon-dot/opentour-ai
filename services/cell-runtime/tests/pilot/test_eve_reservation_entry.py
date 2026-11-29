@@ -678,3 +678,135 @@ def test_composed_reservation_rechecks_private_evidence(tmp_path, host_probe, mo
             admission.dispatcher._receipt(item.dispatch)
         path.write_bytes(before)
     assert admission.current() is True
+
+
+@pytest.mark.parametrize(
+    ("change", "refusal"),
+    [
+        ("derived", None),
+        ("exact", None),
+        ("mismatch", "eve_evaluation_revision_changed"),
+        ("missing", "eve_current_operator_proofs_missing"),
+        ("stale", "eve_reservation_inputs_unavailable"),
+        ("wrong-host", "eve_operator_review_host_changed"),
+        ("changed-request", "eve_signed_capture_request_changed"),
+    ],
+)
+def test_normal_prepare_reads_only_prefit_projection(
+    tmp_path, proposal, monkeypatch, capsys, change, refusal
+):
+    from opentour_cell.pilot import eve_public_admission as live
+
+    draft, native, binding, now = proposal
+    directory = tmp_path.resolve()
+    directory.chmod(0o700)
+    review_dir = directory / "review"
+    review_dir.mkdir(mode=0o700)
+    inputs = directory / "eve-host-inputs"
+    inputs.mkdir(mode=0o700)
+    for path in live._artifact_paths(directory, draft):
+        _private_json(path, [])
+    request_path = review_dir / "request.json"
+    _private_json(request_path, {"cases": [{"case_id": "generated-case"}], "max_new_tokens": 12})
+    review = {
+        "host_ref": draft["host_ref"],
+        "image_id": draft["image_id"],
+        "development_sha256": draft["development_sha256"],
+        "protected_sha256": draft["protected_sha256"],
+        "request_sha256": hashlib.sha256(request_path.read_bytes()).hexdigest(),
+        "not_after": stamp(now + 120),
+    }
+    for name in ("manifest.json", "capture.json", "development-judgments.json"):
+        _private_json(review_dir / name, {})
+    if change == "missing":
+        (review_dir / "capture.json").unlink()
+    if change == "wrong-host":
+        review["host_ref"] = "generated-other-host"
+    if change == "changed-request":
+        _private_json(
+            request_path,
+            {
+                "cases": [{"case_id": "generated-case", "question": "tampered"}],
+                "max_new_tokens": 12,
+            },
+        )
+    _private_json(review_dir / live.REVIEW_FILE, {"payload": review})
+    _private_json(directory / "eve-registry.json", {})
+
+    draft_path = review_dir / "draft.json"
+    original = dict(draft)
+    revision = original["evaluation_revision"]
+    if change == "derived":
+        del original["evaluation_revision"]
+    if change == "mismatch":
+        original["evaluation_revision"] = "0" * 64
+    _private_json(draft_path, original)
+    before = {path: path.read_bytes() for path in directory.rglob("*") if path.is_file()}
+
+    projected = Mock(return_value=revision)
+    if change == "stale":
+        projected.side_effect = ValueError("current_scan_required")
+    verifies = Mock()
+    modules = {
+        "eve_public_residual": SimpleNamespace(
+            prepare_evaluation_revision=projected, verify_public_residual=verifies
+        ),
+        "eve_benchmark": SimpleNamespace(manifest_from_json=Mock(return_value=object())),
+        "eve_capture_custodian": SimpleNamespace(_judgments=Mock(return_value=[])),
+    }
+    monkeypatch.setattr(
+        live, "importlib", SimpleNamespace(import_module=lambda name: modules[name.split(".")[-1]])
+    )
+    monkeypatch.setattr(
+        entry.sr, "_load_root_pin", lambda: (SimpleNamespace(registry_id=entry.REGISTRY), {})
+    )
+    watcher = Mock()
+    watcher.return_value.directory = directory
+    monkeypatch.setattr(entry, "EveScanService", watcher)
+    monkeypatch.setattr(entry, "_native_source", Mock(return_value=native))
+    monkeypatch.setattr(entry, "_checked_inputs", Mock())
+    capabilities = {entry.eve_task.Capability.TRAIN, entry.eve_task.Capability.GENERATE}
+    registration = Mock()
+    registration.return_value.require.return_value = SimpleNamespace(capabilities=capabilities)
+    monkeypatch.setattr(entry.eve_task, "EveRegistry", registration)
+    monkeypatch.setattr(entry.eve_task, "binding_for", Mock(return_value=binding))
+    spend, publish = Mock(), Mock()
+    monkeypatch.setattr(entry, "_exact_grant", spend)
+    monkeypatch.setattr(entry.lr, "publish_plan", publish)
+    args = [
+        "prepare",
+        "--directory",
+        str(directory),
+        "--proof-directory",
+        str(review_dir),
+        "--draft",
+        str(draft_path),
+        "--organization",
+        "generated-tenant",
+        "--workspace",
+        "generated-team",
+        "--channel",
+        "generated-channel",
+        "--owner",
+        "generated-owner",
+    ]
+    assert entry.main(args) == (2 if refusal else 0)
+    result = json.loads(capsys.readouterr().out)
+    artifact = review_dir / "eve-reservation-spend-request.json"
+    if refusal:
+        assert result == {"state": "held", "reason": refusal}
+        assert not artifact.exists()
+    else:
+        assert result["state"] == "prepared"
+        assert result["evaluation_revision"] == revision
+        assert json.loads(artifact.read_bytes()) == entry._prepare_request(*proposal).spend
+        watcher.return_value.check_proposal.assert_called_once()
+        assert watcher.return_value.check_proposal.call_args.kwargs == {"claim": False}
+    assert {path: path.read_bytes() for path in before} == before
+    assert {path for path in directory.rglob("*") if path.is_file()} - before.keys() == (
+        {artifact} if not refusal else set()
+    )
+    assert watcher.call_args.kwargs == {"existing_only": True}
+    verifies.assert_not_called()
+    spend.assert_not_called()
+    publish.assert_not_called()

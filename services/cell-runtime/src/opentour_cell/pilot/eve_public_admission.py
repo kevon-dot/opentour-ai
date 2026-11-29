@@ -34,15 +34,14 @@ MEMBERSHIP_FILE = "eve-public-protected-membership.json"
 MEMBERSHIP_KIND = "eve_public_protected_membership"
 REVIEW_FILE = "eve-public-operator-review.json"
 _INPUT_LIMIT = 8 * 1024 * 1024
-_PROOF_LIMITS = {
-    HOST_FILE: 32768,
-    MEMBERSHIP_FILE: 32768,
+_PREFIT_LIMITS = {
     REVIEW_FILE: sr.MAX_CONFIG_BYTES,
     "manifest.json": _INPUT_LIMIT,
     "request.json": _INPUT_LIMIT,
     "capture.json": _INPUT_LIMIT,
     "development-judgments.json": _INPUT_LIMIT,
 }
+_PROOF_LIMITS = _PREFIT_LIMITS | {HOST_FILE: 32768, MEMBERSHIP_FILE: 32768}
 _SCOPE = ("tenant", "engagement_id", "workspace", "channel", "reviewer", "workflow", "mandate_id")
 _HASH = re.compile(r"[0-9a-f]{64}")
 _VERSION = re.compile(r"[0-9]{1,4}(?:\.[0-9]{1,4}){1,2}")
@@ -405,27 +404,108 @@ def _json(data: bytes) -> Any:
     return json.loads(data, object_pairs_hook=unique)
 
 
-def _immutable_proofs(
-    directory: Path, proofs: Path, item: entry.Prepared
-) -> tuple[dict[Path, bytes], dict[Path, int]]:
-    spec = item.spend["reservation"]
-    files = {
-        **{proofs / name: limit for name, limit in _PROOF_LIMITS.items()},
-        directory / ea.REGISTRY_FILE: sr.MAX_CONFIG_BYTES,
-        directory / f"source-development-{item.intake_revision}.json": _INPUT_LIMIT,
-        directory / "eve-host-inputs" / f"{spec['development_sha256']}.json": _INPUT_LIMIT,
-        directory / "eve-host-inputs" / f"{spec['protected_sha256']}.json": _INPUT_LIMIT,
-    }
+def _read_proofs(files: Mapping[Path, int]) -> dict[Path, bytes]:
     try:
-        return {path: _read(path, limit) for path, limit in files.items()}, files
+        return {path: _read(path, limit) for path, limit in files.items()}
     except (OSError, ValueError):
         raise entry.ReservationHeld("eve_current_operator_proofs_missing") from None
+
+
+def _artifact_paths(directory: Path, scope: Mapping[str, Any]) -> tuple[Path, Path]:
+    inputs = directory / "eve-host-inputs"
+    return (
+        inputs / f"{scope['development_sha256']}.json",
+        inputs / f"{scope['protected_sha256']}.json",
+    )
+
+
+def _residual_arguments(
+    proofs: Path,
+    wires: Mapping[Path, bytes],
+    artifacts: tuple[Path, Path],
+    service: EveScanService,
+    actor: str,
+    intake_revision: str,
+) -> tuple[Any, tuple[Any, ...]]:
+    try:
+        evidence = importlib.import_module("opentour_training.evaluation.eve_public_residual")
+        benchmark = importlib.import_module("opentour_training.evaluation.eve_benchmark")
+        custodian = importlib.import_module("opentour_training.evaluation.eve_capture_custodian")
+    except ImportError:
+        raise entry.ReservationHeld("eve_public_residual_runtime_missing") from None
+
+    manifest = benchmark.manifest_from_json(_json(wires[proofs / "manifest.json"]))
+    request = strict_json(wires[proofs / "request.json"], limit=_INPUT_LIMIT)
+    if not isinstance(request, dict) or not isinstance(request.get("cases"), list):
+        raise entry.ReservationHeld("eve_signed_capture_request_changed")
+    expected_ids = {case["case_id"] for case in request["cases"]}
+    judgments = custodian._judgments(
+        _json(wires[proofs / "development-judgments.json"]), expected_ids
+    )
+    return evidence, (
+        service,
+        actor,
+        intake_revision,
+        manifest,
+        judgments,
+        request["max_new_tokens"],
+        _json(wires[proofs / "capture.json"]),
+        wires[proofs / REVIEW_FILE],
+        wires[artifacts[0]],
+        wires[artifacts[1]],
+    )
+
+
+def project_evaluation_revision(
+    service: EveScanService, proofs: Path, actor: str, draft: Mapping[str, Any]
+) -> str:
+    """Read the signed review and freeze, without live host-spend or budget authority."""
+    artifacts = _artifact_paths(service.directory, draft)
+    wires = _read_proofs(
+        {
+            **{proofs / name: limit for name, limit in _PREFIT_LIMITS.items()},
+            **dict.fromkeys(artifacts, _INPUT_LIMIT),
+        }
+    )
+    evidence, args = _residual_arguments(
+        proofs, wires, artifacts, service, actor, draft["intake_revision"]
+    )
+    revision: object = evidence.prepare_evaluation_revision(*args)
+    if not isinstance(revision, str) or not _HASH.fullmatch(revision):
+        raise entry.ReservationHeld("eve_evaluation_revision_invalid")
+
+    # The resolver authenticated these exact review bytes, including the regenerated request.
+    envelope = strict_json(wires[proofs / REVIEW_FILE], limit=sr.MAX_CONFIG_BYTES)
+    if not isinstance(envelope, dict) or not isinstance(envelope.get("payload"), dict):
+        raise entry.ReservationHeld("eve_operator_review_invalid")
+    review = envelope["payload"]
+    _need(
+        review["host_ref"] == draft["host_ref"] and review["image_id"] == draft["image_id"],
+        "eve_operator_review_host_changed",
+    )
+    _need(
+        all(review[field] == draft[field] for field in ("development_sha256", "protected_sha256")),
+        "eve_operator_review_inputs_changed",
+    )
+    _need(
+        hashlib.sha256(wires[proofs / "request.json"]).hexdigest() == review["request_sha256"],
+        "eve_signed_capture_request_changed",
+    )
+    _need(draft["deadline"] <= _expiry(review), "eve_operator_proof_window_too_short")
+    return revision
 
 
 def compose(directory: Path, proofs: Path, item: entry.Prepared) -> entry.Admission:
     """Bind real signed proof inputs to the native metadata-only reservation port."""
     spec = item.spend["reservation"]
-    wires, limits = _immutable_proofs(directory, proofs, item)
+    artifacts = _artifact_paths(directory, spec)
+    limits = {
+        **{proofs / name: limit for name, limit in _PROOF_LIMITS.items()},
+        directory / ea.REGISTRY_FILE: sr.MAX_CONFIG_BYTES,
+        directory / f"source-development-{item.intake_revision}.json": _INPUT_LIMIT,
+        **dict.fromkeys(artifacts, _INPUT_LIMIT),
+    }
+    wires = _read_proofs(limits)
     verifier = sr.PilotVerifier(wires[directory / ea.REGISTRY_FILE])
 
     def signed(name: str) -> dict[str, object]:
@@ -442,40 +522,15 @@ def compose(directory: Path, proofs: Path, item: entry.Prepared) -> entry.Admiss
         hashlib.sha256(request_wire).hexdigest() == host.details["request_sha256"],
         "eve_signed_capture_request_changed",
     )
-    try:
-        evidence = importlib.import_module("opentour_training.evaluation.eve_public_residual")
-        benchmark = importlib.import_module("opentour_training.evaluation.eve_benchmark")
-        custodian = importlib.import_module("opentour_training.evaluation.eve_capture_custodian")
-    except ImportError:
-        raise entry.ReservationHeld("eve_public_residual_runtime_missing") from None
-
     service = EveScanService(
         directory, spec["tenant"], spec["workspace"], spec["channel"], existing_only=True
     )
     service.check_proposal(spec, claim=False)
-    manifest = benchmark.manifest_from_json(_json(wires[proofs / "manifest.json"]))
-    request = strict_json(request_wire, limit=_INPUT_LIMIT)
-    if not isinstance(request, dict) or not isinstance(request.get("cases"), list):
-        raise entry.ReservationHeld("eve_signed_capture_request_changed")
-    expected_ids = {case["case_id"] for case in request["cases"]}
-    judgments = custodian._judgments(
-        _json(wires[proofs / "development-judgments.json"]), expected_ids
-    )
-    dev, protected = (
-        wires[directory / "eve-host-inputs" / f"{spec[field]}.json"]
-        for field in ("development_sha256", "protected_sha256")
+    evidence, args = _residual_arguments(
+        proofs, wires, artifacts, service, spec["reviewer"], item.intake_revision
     )
     residual = evidence.verify_public_residual(
-        service,
-        spec["reviewer"],
-        item.intake_revision,
-        manifest,
-        judgments,
-        request["max_new_tokens"],
-        _json(wires[proofs / "capture.json"]),
-        wires[proofs / REVIEW_FILE],
-        dev,
-        protected,
+        *args,
         verify_capture_origin=lambda origin: _host_origin(host, origin),
         verify_protected_membership=lambda origin: _membership(membership, item, host, origin),
     )

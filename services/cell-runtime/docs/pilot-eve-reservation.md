@@ -16,7 +16,8 @@ already approved for the private site.
   eve-reservation prepare --directory "$OPENTOUR_WORKER_DIRECTORY" \
   --organization "$OPENTOUR_ORGANIZATION" --workspace "$OPENTOUR_SLACK_WORKSPACE" \
   --channel "$OPENTOUR_SLACK_CHANNEL" --owner "$OPENTOUR_SLACK_OWNER" \
-  --draft "$OPENTOUR_PRIVATE_REVIEW_DIRECTORY/eve-reservation-draft.json"
+  --draft "$OPENTOUR_PRIVATE_REVIEW_DIRECTORY/eve-reservation-draft.json" \
+  --proof-directory "$OPENTOUR_PRIVATE_PROOF_DIRECTORY"
 ```
 
 The input must be a regular owner-only JSON file under an owner-only directory. Set
@@ -27,13 +28,17 @@ The input must be a regular owner-only JSON file under an owner-only directory. 
 | `intake_revision` | Hash of the admitted, training-authorized intake for the current native watch snapshot. |
 | `development_sha256`, `protected_sha256` | Exact development and membership files from the [host input handoff](pilot-eve-worker.md), staged in the worker's private `eve-host-inputs` directory, with each filename its SHA-256 plus `.json`. |
 | `incumbent_ref`, `benchmark_ref`, `baseline_ref` | Current approved version identifiers for the frozen benchmark and its baseline. |
-| `evaluation_id`, `evaluation_revision`, `recipe` | Trusted development residual receipt and its exact native fixed-step recipe. Use the dispatch recipe fields and integer zero for `min_improvement`. |
+| `evaluation_id`, `evaluation_revision`, `recipe` | Trusted development residual receipt and its exact native fixed-step recipe. With `--proof-directory`, `evaluation_revision` may be omitted. A supplied value must match the verified revision. Use integer zero for `min_improvement`. |
 | `grant_revision`, `license_ref`, `capability_receipt_ref` | Current authorized connector grant, license and observed-capability references. |
 | `host_ref`, `region`, `credential_ref`, `image_id` | Verified local EVE host, region, opaque runtime identity and sha256 image identity from the approved host preflight. The owner-private `eve-registry.json` registration binds the exact host and model route. |
 | `issued_at`, `not_after`, `starts_at`, `deadline` | Exact signing window as UTC datetime strings and exact host window as whole epoch seconds. |
 | `max_cents`, `hourly_cents`, `max_rows` | Approved all-in USD ceiling, hourly price in cents and row limit. The ceiling is at most 1,000 cents and the cumulative worker window is at most 14,400 seconds. |
 
-The command reads the existing watcher without creating or repairing scan state. It rehashes the
+Prepare verifies the signed operator review, canonical capture request and exact current
+intake lineage and returns their evaluation revision. It needs the manifest, request, capture,
+development judgments and signed review listed below. The separately signed host price and
+protected-membership attestation are required at reserve. Prepare reads the existing watcher
+without creating or repairing scan state. It rehashes the
 private trainer files and checks that their case, family and prompt
 references do not overlap the protected split. It derives the native plan, reservation and
 dispatch intent identity. It writes one unsigned `eve-reservation-spend-request.json` beside the

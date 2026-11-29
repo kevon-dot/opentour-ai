@@ -113,9 +113,13 @@ def _need(condition: object, reason: str) -> None:
         raise ReservationHeld(reason)
 
 
-def _draft(value: object) -> dict[str, Any]:
-    if not isinstance(value, dict) or value.keys() != _DRAFT_FIELDS:
+def _draft(value: object, *, derive_evaluation: bool = False) -> dict[str, Any]:
+    if not isinstance(value, dict):
         raise ReservationHeld("invalid_eve_reservation_draft")
+    fields = _DRAFT_FIELDS
+    if derive_evaluation and "evaluation_revision" not in value:
+        fields = fields - {"evaluation_revision"}
+    _need(value.keys() == fields, "invalid_eve_reservation_draft")
     _need(
         value["schema_version"] == DRAFT_SCHEMA
         and all(
@@ -365,17 +369,35 @@ def _prepare_request(
 
 
 def prepare(
-    directory: Path, organization: str, workspace: str, channel: str, owner: str, draft_path: Path
+    directory: Path,
+    organization: str,
+    workspace: str,
+    channel: str,
+    owner: str,
+    draft_path: Path,
+    *,
+    proof_directory: Path | None = None,
 ) -> Prepared:
     # This reads the build-pinned root, not a registry or path selected by the operator.
     pin, _ = sr._load_root_pin()
     _need(pin.registry_id == REGISTRY, "eve_training_only_root_required")
-    draft = _draft(strict_json(_read(draft_path, 32768)))
+    draft = _draft(
+        strict_json(_read(draft_path, 32768)), derive_evaluation=proof_directory is not None
+    )
     service = EveScanService(directory, organization, workspace, channel, existing_only=True)
     context = _native_source(
         directory, service, owner, draft["intake_revision"], deadline=draft["deadline"]
     )
     _checked_inputs(directory, draft, context.development_count)
+    if proof_directory is not None:
+        from opentour_cell.pilot.eve_public_admission import project_evaluation_revision
+
+        revision = project_evaluation_revision(service, proof_directory, owner, draft)
+        _need(
+            draft.get("evaluation_revision", revision) == revision,
+            "eve_evaluation_revision_changed",
+        )
+        draft["evaluation_revision"] = revision
     registry_path = directory / "eve-registry.json"
     # Enforce private permissions before passing the installed registry to its owning reader.
     _read(registry_path, 32768)
@@ -478,6 +500,7 @@ def main(
                 args.channel,
                 args.owner,
                 args.draft,
+                proof_directory=args.proof_directory,
             )
 
         admission = installed_admission
@@ -519,7 +542,10 @@ def main(
     ):
         print('{"state":"held","reason":"eve_reservation_inputs_unavailable"}')
         return 2
-    print(json.dumps({"state": "prepared", "plan_ref": item.plan.plan_ref}))
+    result_payload = {"state": "prepared", "plan_ref": item.plan.plan_ref}
+    if args.proof_directory is not None:
+        result_payload["evaluation_revision"] = item.dispatch.evaluation_revision
+    print(json.dumps(result_payload))
     return 0
 
 
