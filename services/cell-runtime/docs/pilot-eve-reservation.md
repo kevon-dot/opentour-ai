@@ -42,29 +42,52 @@ The owner and custodian independently verify the current host price, source evid
 request before issuing the exact native spend envelope `eve-spend-mandate.json`. The installed
 `reserve` action uses the same inputs. It holds without an installed admission port.
 
-## Install the current-run admission port
+## Reserve the verified proposal
 
-The installer must connect the current authorized OPE-417 evaluation and OPE-506 observed model
-connector before enabling `reserve`. The worker-owned entry receives a trusted factory for the
-prepared native request. The factory returns an `Admission` with a `ResidualBinding` derived
-from the verified OPE-562 result. This binding pins the intake and authority revisions, source
-and scan generation, residual evaluation revision, development and protected file hashes, host
-and trainer image. A missing or mismatched binding holds the reservation.
+Use the same installed worker kit and its pinned Python environment with the approved CPU
+training wheel. The wheel supplies the OPE-562 residual verifier. Prepare still works before
+the wheel or any signed live proof is present. Keep the files in an owner-only handoff directory.
 
-The same factory provides an OPE-418 `FitDispatcher` with the same site's
-`MandateFitLedger`, an `EligibilitySource` backed by the verified current EVE development
-residual, a scoped `AdmittedSnapshot` projection of current source, evidence and documentation
-revisions, and the qualified `Preflight` connector and grant lookup. The eligibility source must
-expose the actual native `fit_eligible` receipt, including its exact model, recipe and capability
-reference, and recheck eligibility against the current snapshot and mandate. Connector evidence
-must identify the exact qualified EVE host, model and recipe and return a current enforceable
-all-in estimate within the independently signed bound.
+```sh
+"$OPENTOUR_WORKER_PYTHON" -I -B "$OPENTOUR_WORKER_KIT/opentour-slack.pyz" \
+  eve-reservation reserve --directory "$OPENTOUR_WORKER_DIRECTORY" \
+  --organization "$OPENTOUR_ORGANIZATION" --workspace "$OPENTOUR_SLACK_WORKSPACE" \
+  --channel "$OPENTOUR_SLACK_CHANNEL" --owner "$OPENTOUR_SLACK_OWNER" \
+  --draft "$OPENTOUR_PRIVATE_REVIEW_DIRECTORY/eve-reservation-draft.json" \
+  --proof-directory "$OPENTOUR_PRIVATE_PROOF_DIRECTORY"
+```
 
-The existing EVE capture and assessment output is labelled generated. It establishes a
-development handoff and a measured-output shape. An unsigned assessment, a self-digest or a
-caller-supplied claim cannot supply the current production admission port. With that port
-configured, reservation publishes a sealed plan through the native producer and reuses the
-checked reserve-only path. Its plan install allows initial publication and an identical retry.
-A different existing sealed plan stays intact and holds the new admission. A stable operation
-key yields the same native reservation while its authority is current. The separate private
-**Approve and train** action remains the only start path for this installed worker.
+| Proof | Source |
+| --- | --- |
+| `manifest.json`, `request.json`, `capture.json`, `development-judgments.json` | Current frozen public benchmark, canonical native capture request, exact real pinned-model output, and independently reviewed development judgments. |
+| `eve-public-operator-review.json` | Owner and custodian native grant with subtype `eve_public_prefit_residual`. It signs the current watching intake, capture, reviews and exact trainer file hashes. |
+| `eve-public-protected-membership.json` | Owner and custodian native grant with subtype `eve_public_protected_membership`. It attests that the protected fingerprints came from the frozen held-out prompts. Include exactly `profile_version`, `kind`, `tenant`, `engagement_id`, `workspace`, `channel`, `reviewer`, `workflow`, `mandate_id`, `issued_at`, `not_after`, `intake_revision`, `authority_revision`, `source_snapshot`, `scan_generation`, `manifest_digest`, `heldout_content_digest`, and `protected_sha256`. |
+| `eve-public-training-host.json` | Owner and custodian native grant with subtype `eve_public_training_host`. It signs the exact fit intent, current scope, and precharge observation detailed below. |
+
+The host grant uses the same scope and timestamps as the membership grant. Its remaining
+fields are `fit_intent_digest` and an `observation` object:
+
+- Provider identity and expiry include `project`, `zone`, `instance_id` (provider's decimal ID
+  string), `host_ref` (`gce-` plus that ID), `status`, `provisioning_model`, `machine_type`,
+  `service_accounts`, `ssh_host_sha256`, `termination_action`, `provider_created_at`,
+  `provider_deadline`, and `observed_at`. The VM must be running as Spot with a single A100
+  80 GB, an independently verified SSH host key, provider DELETE deadline, and no attached
+  service account. The three provider times are whole epoch seconds.
+- Host readback includes `gpu_model`, `gpu_memory_mib`, `driver`, `cuda`, `free_disk_bytes`,
+  `model_revision`, `model_sha256`, `tokenizer_sha256`, `template_sha256`,
+  `image_manifest_sha256`, `image_id` (image config digest), `network_isolated`,
+  `model_readonly`, and `trainer_ready`.
+- The exact proposal and current capture bind `starts_at`, `deadline`, `max_cents`,
+  `hourly_cents`, `max_rows`, `steps`, `estimated_all_in_cents`,
+  `capability_receipt_ref`, `capture_witness_sha256`, `capture_digest`,
+  `benchmark_manifest_digest`, and `request_sha256`. The estimate includes the entire
+  provider-billed interval and storage inside the approved ceiling. The signed host,
+  protected-membership, and operator-review windows cover the proposed reservation deadline.
+
+The verifier resolves a current eligible residual, its exact fixed-step recipe, and the
+observed model route. It checks the proof commitments and current source under the native
+reservation transaction. A missing, stale, changed or unverified proof holds the action. A
+successful reservation can only seal the first plan or replay an identical plan and reservation.
+The command returns a reservation reference. The existing Slack **Approve and train**
+action starts the separately approved run. Actual optimizer progress, checkpoint recovery,
+independent scoring, and provider billing are evidenced by the real pilot.

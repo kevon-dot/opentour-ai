@@ -381,3 +381,290 @@ def test_second_plan_cannot_replace_a_sealed_current_plan(tmp_path, proposal, mo
     with pytest.raises(entry.lr.LearningRunError, match="published_learning_plan_conflict"):
         entry.lr.publish_plan(directory, newer, replace_existing=False)
     assert before == path.read_bytes()
+
+
+@pytest.fixture
+def host_probe(proposal):
+    from opentour_cell.pilot import eve_public_admission as live
+
+    draft, context, binding, now = proposal
+    tokenizer, template = live._TOKENIZER, live._TEMPLATE
+    host_ref = "gce-1234567890123"
+    fingerprint = (
+        "eve-fp:" + live.eve_task.digest(["sha256:" + tokenizer, "sha256:" + template])[7:]
+    )
+    item = entry._prepare_request(
+        draft | {"host_ref": host_ref},
+        context,
+        replace(binding, account_or_host=host_ref, preprocessing_revision=fingerprint),
+        now,
+    )
+    spec = item.spend["reservation"]
+    observation = {
+        **{field: spec[field] for field in live._PRICE},
+        "project": "generated-eve-pilot",
+        "zone": "us-central1-a",
+        "instance_id": "1234567890123",
+        "host_ref": host_ref,
+        "status": "RUNNING",
+        "provisioning_model": "SPOT",
+        "machine_type": "a2-ultragpu-1g",
+        "service_accounts": [],
+        "ssh_host_sha256": "SHA256:" + "K" * 43,
+        "termination_action": "DELETE",
+        "provider_created_at": now - 5,
+        "provider_deadline": now + 65,
+        "observed_at": now - 1,
+        "gpu_model": "NVIDIA A100-SXM4-80GB",
+        "gpu_memory_mib": 81920,
+        "driver": "580.65.06",
+        "cuda": "13.0",
+        "free_disk_bytes": 150_000_000_000,
+        "model_revision": ea.EVE,
+        "model_sha256": live._MODEL,
+        "tokenizer_sha256": tokenizer,
+        "template_sha256": template,
+        "image_manifest_sha256": "4" * 64,
+        "image_id": spec["image_id"],
+        "network_isolated": True,
+        "model_readonly": True,
+        "trainer_ready": True,
+        "estimated_all_in_cents": 20,
+        "capability_receipt_ref": item.dispatch.capability_receipt_ref,
+        "capture_witness_sha256": "5" * 64,
+        "capture_digest": "sha256:" + "6" * 64,
+        "benchmark_manifest_digest": "sha256:" + "7" * 64,
+        "request_sha256": "8" * 64,
+    }
+    payload = {
+        **{field: spec[field] for field in live._SCOPE},
+        "profile_version": "1.0",
+        "kind": live.HOST_KIND,
+        "issued_at": stamp(now - 1),
+        "not_after": stamp(now + 60),
+        "fit_intent_digest": spec["fit_intent_digest"],
+        "observation": observation,
+    }
+    return live, item, payload, now
+
+
+@pytest.mark.parametrize(
+    "changed",
+    [
+        {"provider_deadline": 1},
+        {"instance_id": "2345678901234"},
+        {"zone": "us-east1-b"},
+        {"service_accounts": ["generated-service"]},
+        {"gpu_memory_mib": 40960},
+        {"driver": "580.65.05"},
+        {"cuda": "12.9"},
+        {"image_id": "sha256:" + "9" * 64},
+        {"estimated_all_in_cents": 5},
+        {"estimated_all_in_cents": 1001},
+        {"tokenizer_sha256": "0" * 64},
+        {"free_disk_bytes": 149_999_999_999},
+        {"trainer_ready": False},
+    ],
+)
+def test_signed_host_binding_refuses_wrong_host_readiness_or_price(host_probe, changed):
+    live, item, payload, now = host_probe
+    observation = payload["observation"] | changed
+    with pytest.raises(entry.ReservationHeld):
+        live._host_from_payload(payload | {"observation": observation}, item, now)
+
+
+def test_host_port_can_reserve_metadata_and_cannot_launch(host_probe):
+    live, item, payload, now = host_probe
+    host = live._host_from_payload(payload, item, now)
+    fresh = Mock(return_value=True)
+    metadata = live.HostMetadata(item, host, fresh)
+    request = item.dispatch
+    preflight = mc.Preflight(metadata, metadata.grant)
+    capability = preflight.discover(request.actor, request.binding, mc.Purpose.TRAINING)
+    assert capability.state is mc.State.TRAINABLE
+    observed = metadata.observe(request.binding, mc.Purpose.TRAINING)
+    assert not observed.checkpoint_recovery
+    intent = mc.FitIntent(
+        request.binding,
+        request.grant_revision,
+        request.benchmark_revision,
+        request.development_digest,
+        "generated-intent",
+        request.fields,
+        request.bound,
+    )
+    assert metadata.estimate(intent).maximum_minor_units == 20
+    assert metadata.estimate(replace(intent, grant_revision="changed")) is None
+    with pytest.raises(mc.CapabilityError, match="eve_slack_launch_required"):
+        metadata.submit(intent)
+    fresh.return_value = False
+    assert metadata.grant(request.actor, request.binding, mc.Purpose.TRAINING) is None
+    assert metadata.estimate(intent) is None
+
+
+def test_membership_pins_frozen_protected_fingerprints(host_probe):
+    live, item, payload, now = host_probe
+    host = live._host_from_payload(payload, item, now)
+    spec = item.spend["reservation"]
+    origin = SimpleNamespace(
+        manifest_digest=host.details["benchmark_manifest_digest"],
+        heldout_content_digest="sha256:" + "9" * 64,
+        protected_sha256=spec["protected_sha256"],
+    )
+    membership = {
+        **{field: spec[field] for field in live._SCOPE},
+        "profile_version": "1.0",
+        "kind": live.MEMBERSHIP_KIND,
+        "issued_at": payload["issued_at"],
+        "not_after": payload["not_after"],
+        "intake_revision": item.intake_revision,
+        "authority_revision": item.authority_revision,
+        "source_snapshot": spec["source_snapshot"],
+        "scan_generation": spec["scan_generation"],
+        **vars(origin),
+    }
+    assert live._membership(membership, item, host, origin)
+    for change in (
+        {"kind": live.HOST_KIND},
+        {"scan_generation": True},
+        {"source_snapshot": "0" * 64},
+        {"protected_sha256": "0" * 64},
+        {"heldout_content_digest": "sha256:" + "0" * 64},
+        {"manifest_digest": "sha256:" + "0" * 64},
+    ):
+        assert not live._membership(membership | change, item, host, origin)
+
+
+def test_builtin_admission_missing_proof_holds_before_plan(
+    tmp_path, host_probe, monkeypatch, capsys
+):
+    live, item, _, now = host_probe
+    monkeypatch.setattr(entry, "prepare", Mock(return_value=item))
+    monkeypatch.setattr(entry, "_exact_grant", Mock(return_value=ea.parse_grant(item.spend, now)))
+    publish = Mock()
+    monkeypatch.setattr(entry.lr, "publish_plan", publish)
+    args = [
+        "reserve",
+        "--directory",
+        str(tmp_path),
+        "--proof-directory",
+        str(tmp_path / "absent"),
+        "--draft",
+        str(tmp_path / "draft.json"),
+        "--organization",
+        "generated-tenant",
+        "--workspace",
+        "generated-team",
+        "--channel",
+        "generated-channel",
+        "--owner",
+        "generated-owner",
+    ]
+    assert entry.main(args) == 2
+    assert json.loads(capsys.readouterr().out)["reason"] == "eve_current_operator_proofs_missing"
+    publish.assert_not_called()
+    assert not (tmp_path / live.HOST_FILE).exists()
+
+
+def test_composed_reservation_rechecks_private_evidence(tmp_path, host_probe, monkeypatch):
+    live, item, host_payload, now = host_probe
+    spec = item.spend["reservation"]
+    directory = tmp_path.resolve()
+    directory.chmod(0o700)
+    proofs = directory / "proofs"
+    proofs.mkdir(mode=0o700)
+    inputs = directory / "eve-host-inputs"
+    inputs.mkdir(mode=0o700)
+    membership = SimpleNamespace(
+        manifest_digest=host_payload["observation"]["benchmark_manifest_digest"],
+        heldout_content_digest="sha256:" + "9" * 64,
+        protected_sha256=spec["protected_sha256"],
+    )
+    membership_payload = {
+        **{field: spec[field] for field in live._SCOPE},
+        "profile_version": "1.0",
+        "kind": live.MEMBERSHIP_KIND,
+        "issued_at": host_payload["issued_at"],
+        "not_after": host_payload["not_after"],
+        "intake_revision": item.intake_revision,
+        "authority_revision": item.authority_revision,
+        "source_snapshot": spec["source_snapshot"],
+        "scan_generation": spec["scan_generation"],
+        **vars(membership),
+    }
+    request = proofs / "request.json"
+    _private_json(request, {"cases": [{"case_id": "generated-case"}], "max_new_tokens": 12})
+    request_hash = hashlib.sha256(request.read_bytes()).hexdigest()
+    host_payload["observation"]["request_sha256"] = request_hash
+    origin = SimpleNamespace(
+        host_ref=spec["host_ref"],
+        image_id=spec["image_id"],
+        witness_sha256=host_payload["observation"]["capture_witness_sha256"],
+        request_sha256=request_hash,
+        capture_digest=host_payload["observation"]["capture_digest"],
+        model_revision=ea.EVE,
+    )
+    for name in ("manifest.json", "capture.json", "development-judgments.json"):
+        _private_json(proofs / name, {})
+    for name in (live.HOST_FILE, live.REVIEW_FILE, live.MEMBERSHIP_FILE):
+        _private_json(proofs / name, name)
+    _private_json(directory / live.ea.REGISTRY_FILE, {})
+    source_file = directory / f"source-development-{item.intake_revision}.json"
+    _private_json(source_file, {})
+    for field in ("development_sha256", "protected_sha256"):
+        _private_json(inputs / f"{spec[field]}.json", {})
+
+    # Generated proof verifiers model the OPE-562 boundary. The threaded native reservation
+    # tests supply actual #276 ledger evidence separately.
+    signed = Mock(side_effect=[host_payload, host_payload, membership_payload])
+    monkeypatch.setattr(live.sr, "PilotVerifier", Mock(return_value=SimpleNamespace(verify=signed)))
+    monkeypatch.setattr(live, "EveScanService", Mock())
+    live.LearningMandates(directory, spec["tenant"], entry.ENGAGEMENT, owner=spec["reviewer"])
+    monkeypatch.setattr(
+        live.source_intake,
+        "check_current_intake",
+        Mock(return_value={"workflow": spec["workflow"], "dataset_id": spec["dataset"]}),
+    )
+
+    def verified(*_args, verify_capture_origin, verify_protected_membership):
+        assert verify_capture_origin(origin)
+        assert verify_protected_membership(membership)
+        return SimpleNamespace(
+            intake_revision=item.intake_revision,
+            authority_revision=item.authority_revision,
+            source_revision=spec["source_snapshot"],
+            generation=spec["scan_generation"],
+            evaluation_revision=item.dispatch.evaluation_revision,
+            development_sha256=spec["development_sha256"],
+            protected_sha256=spec["protected_sha256"],
+            origin=origin,
+            manifest_digest=membership.manifest_digest,
+            evidence_tier="operator_observed",
+            residual_rows=2,
+        )
+
+    modules = {
+        "eve_public_residual": SimpleNamespace(
+            verify_public_residual=verified, PublicResidual=SimpleNamespace
+        ),
+        "eve_benchmark": SimpleNamespace(manifest_from_json=Mock(return_value=object())),
+        "eve_capture_custodian": SimpleNamespace(_judgments=Mock(return_value=[])),
+    }
+    monkeypatch.setattr(
+        live, "importlib", SimpleNamespace(import_module=lambda name: modules[name.split(".")[-1]])
+    )
+    monkeypatch.setattr(live.time, "time", lambda: now)
+    admission = live.compose(directory, proofs, item)
+    assert admission.current() is True
+    assert admission.dispatcher._receipt(item.dispatch)["snapshot_ref"] == spec["source_snapshot"]
+    assert signed.call_count == 3
+    assert all(call.args[1] == live.sr.GRANT_PURPOSE for call in signed.call_args_list)
+
+    for path in (source_file, proofs / "development-judgments.json", proofs / live.REVIEW_FILE):
+        before = path.read_bytes()
+        _private_json(path, {"tampered": True})
+        assert admission.current() is False
+        with pytest.raises(fd.DispatchError, match="evaluation_unavailable"):
+            admission.dispatcher._receipt(item.dispatch)
+        path.write_bytes(before)
+    assert admission.current() is True

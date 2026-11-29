@@ -90,6 +90,7 @@ class ResidualBinding:
 class Admission:
     dispatcher: fd.FitDispatcher
     residual: ResidualBinding
+    current: Callable[[], bool] | None = None
 
 
 @dataclass(frozen=True)
@@ -433,6 +434,8 @@ def reserve(
     )
     _need(current() == item, "eve_preparation_changed")
     _exact_grant(directory, item)
+    if admission.current is not None:
+        _need(admission.current(), "eve_current_evidence_changed")
     try:
         lr.publish_plan(directory, item.plan, replace_existing=False)
     except lr.LearningRunError as error:
@@ -458,7 +461,9 @@ def main(
         parser.add_argument(f"--{arg}", required=True)
     parser.add_argument("--directory", type=Path, required=True)
     parser.add_argument("--draft", type=Path, required=True)
+    parser.add_argument("--proof-directory", type=Path)
     args = parser.parse_args(argv)
+    args.directory = args.directory.absolute()
     try:
 
         def current() -> Prepared:
@@ -471,8 +476,16 @@ def main(
                 args.draft,
             )
 
-        if args.action == "reserve" and installed_admission is not None:
-            result = reserve(args.directory, current, installed_admission)
+        admission = installed_admission
+        if args.action == "reserve" and admission is None and args.proof_directory is not None:
+            from opentour_cell.pilot.eve_public_admission import compose
+
+            def installed(item: Prepared) -> Admission:
+                return compose(args.directory, args.proof_directory, item)
+
+            admission = installed
+        if args.action == "reserve" and admission is not None:
+            result = reserve(args.directory, current, admission)
             if result.stage != "reserved":
                 raise ReservationHeld(result.reason or "eve_reservation_held")
             print(json.dumps({"state": "reserved", "reservation_ref": result.execution_id}))
