@@ -76,7 +76,7 @@ class PeerQualification(unittest.TestCase):
             self.assertEqual(db.execute("SELECT name,type FROM sqlite_master ORDER BY name").fetchall(),
                              [("eve_jobs", "view"), ("permission", "table")])
 
-    def start_ssh(self):
+    def start_ssh(self, *, force_argv=None, readonly=None):
         keys = self.root / "keys"
         keys.mkdir(mode=0o700)
         for name in ("host", "controller", "other"):
@@ -93,7 +93,7 @@ class PeerQualification(unittest.TestCase):
             )
         user = pwd.getpwuid(os.getuid()).pw_name
         receiver = Path(__file__).with_name("eve_exchange_projection_fixture.py").resolve()
-        force = shlex.join([sys.executable, "-I", "-B", str(receiver), str(self.host)])
+        force = shlex.join(force_argv or [sys.executable, "-I", "-B", str(receiver), str(self.host)])
         config = keys / "sshd.config"
         config.write_text("\n".join([
             "ListenAddress 127.0.0.1", f"Port {port}", f"HostKey {keys}/host",
@@ -104,7 +104,20 @@ class PeerQualification(unittest.TestCase):
         ]))
         sudo = [] if os.geteuid() == 0 else ["sudo", "-n"]
         subprocess.run([*sudo, "mkdir", "-p", "/run/sshd"], check=True, timeout=5)
-        daemon = subprocess.Popen([*sudo, "/usr/sbin/sshd", "-D", "-e", "-f", config],
+        daemon_argv = ["/usr/sbin/sshd", "-D", "-e", "-f", str(config)]
+        if readonly is not None:
+            # The generated server and its unprivileged authenticated sessions inherit
+            # the private read-only mount while the test process retains its own view.
+            mount_then_serve = """
+import os, subprocess, sys
+directory, *daemon = sys.argv[1:]
+subprocess.run(["mount", "--bind", directory, directory], check=True)
+subprocess.run(["mount", "-o", "remount,bind,ro", directory], check=True)
+os.execv(daemon[0], daemon)
+"""
+            daemon_argv = ["unshare", "--mount", "--propagation", "private", "--", sys.executable,
+                           "-I", "-B", "-c", mount_then_serve, str(readonly), *daemon_argv]
+        daemon = subprocess.Popen([*sudo, *daemon_argv],
                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
         def stop():
@@ -168,6 +181,34 @@ class PeerQualification(unittest.TestCase):
         self.assertEqual(self.offline_boundary(row), "stopped")
         self.assertNotEqual(send(frame(resume)).returncode, 0)
         self.assertNotEqual(send(dict(live, version=stop["version"] + 1)).returncode, 0)
+
+    @unittest.skipUnless(sys.platform == "linux", "requires disposable Linux SSH and mounts")
+    def test_production_candidate_readback_over_pinned_ssh(self):
+        from test_eve_candidate_exchange_receipt import CandidateReadback, REPO
+
+        candidate = CandidateReadback()
+        self.addCleanup(candidate.doCleanups)
+        candidate.setUp()
+        # The selected installed trainer packages are supplied by this exact
+        # source checkout in CI. Nothing in the requested SSH command controls argv.
+        invoke = ("import runpy, sys; sys.path.insert(0, sys.argv.pop(1)); "
+                  "sys.argv.pop(0); runpy.run_path(sys.argv[0], run_name='__main__')")
+        argv = [sys.executable, "-I", "-B", "-c", invoke, str(REPO / "training/src"),
+                *candidate.argv[2:]]
+        send = self.start_ssh(force_argv=argv, readonly=candidate.work)
+        request = {"work": "/ignored", "trainer_id": "ignored"}
+        expected = candidate.read()
+        self.assertEqual(expected.returncode, 0, expected.stderr)
+        for _ in range(2):
+            result = send(request, command="candidate-receipt")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout), json.loads(expected.stdout))
+        self.assertNotEqual(send(request, command="candidate-receipt extra").returncode, 0)
+        self.assertNotEqual(send(request, identity="other", command="candidate-receipt").returncode, 0)
+        self.assertNotEqual(send(request, pinned="other", command="candidate-receipt").returncode, 0)
+        candidate.manifest.write_text("{}")
+        result = send(request, command="candidate-receipt")
+        self.assertEqual((result.returncode, result.stdout), (1, ""))
 
     def offline_boundary(self, row):
         sudo = [] if os.geteuid() == 0 else ["sudo", "-n"]
