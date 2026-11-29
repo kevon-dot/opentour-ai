@@ -144,8 +144,8 @@ def messages(case: dict[str, Any], arm: str) -> list[dict[str, str]]:
     )
     system = OUTPUT_RULE if arm == BASELINE else OUTPUT_RULE + "\n" + eve.GROUNDING_REPAIR
     return [
-        {"role": "system", "content": system},
-        {"role": "user", "content": f"Evidence: {context}\nQuestion: {case['question']}"},
+        dict(role="system", content=system),
+        dict(role="user", content=f"Evidence: {context}\nQuestion: {case['question']}"),
     ]
 
 
