@@ -17,6 +17,7 @@ import tempfile
 import time
 import unicodedata
 from collections import Counter, defaultdict
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -696,6 +697,7 @@ def freeze_intake(
     output: Path,
     *,
     confirmation: Json | None = None,
+    before_publish: Callable[[Json], None] | None = None,
 ) -> Json:
     """Create the immutable private evaluation input; no data is transmitted."""
     with store.engagement_guard():
@@ -787,6 +789,8 @@ def freeze_intake(
             "confirmed_recurring_error": error_class is not None,
             "confirmed_error_class_id": error_class["class_id"] if error_class else None,
         }
+        if before_publish is not None:
+            before_publish(data)
         _publish(
             store.path.parent / ("source-development-" + revision + ".json"),
             {"rows": data["development"]},
@@ -1009,9 +1013,30 @@ def main(argv: list[str] | None = None) -> int:
         if cmd == "freeze":
             p.add_argument("--output", type=Path, required=True)
             p.add_argument("--confirmation", type=Path)
+    public = actions.add_parser("freeze-public")
+    for name in ("workspace", "channel", "actor", "source-revision"):
+        public.add_argument("--" + name, required=True)
+    public.add_argument("--scan-generation", type=int, required=True)
     actions.add_parser("inspect").add_argument("--intake", type=Path, required=True)
     actions.add_parser("withdraw").add_argument("--grant-attestation", required=True)
     args = parser.parse_args(argv)
+    if args.action == "freeze-public":
+        from opentour_cell.pilot.eve_scan import EveScanService
+
+        try:
+            path = args.store.absolute()
+            require(path.name == "training.sqlite3", "private_source_unavailable")
+            scan = EveScanService(
+                path.parent, args.organization, args.workspace, args.channel, existing_only=True
+            )
+            revision = scan.freeze_public_intake(
+                args.actor, args.scan_generation, args.source_revision
+            )
+            print(canonical({"intake_revision": revision}))
+            return 0
+        except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
+            print("eve_public_source_freeze_held", file=sys.stderr)
+            return 1
     try:
         store = LocalTrainingStore(args.store, args.organization)
         if args.action == "withdraw":

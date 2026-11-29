@@ -43,6 +43,23 @@ The owner receives a revision, exact byte and normalized source hashes, developm
 
 The managed workflow inspects grant metadata without opening protected answers. Simple repairs use a separate development file. Parameter training additionally requires the unexpired training attestation and the confirmed class. Inference consumes only frozen case IDs and allowed features. A separate evaluator can then open the approved references and provenance. A structurally valid empty protected set leaves the evaluation without evidence. A trusted operator who already has supplied repair outputs can use `supplied_manifest` to produce the existing evaluation-only enrollment shape. Unknown predictions stay missing, and predictions for any outside event are refused.
 
+## Freeze the current public EVE scan
+
+After **Start scan** finishes, run the source command as the installed worker identity with
+the active Watching generation and source revision. The public rehearsal's signed owner scope,
+native source receipt, and separate training consent must still be current.
+
+```sh
+"$OPENTOUR_WORKER_PYTHON" -I -B "$OPENTOUR_WORKER_KIT/opentour-slack.pyz" source \
+  --store "$OPENTOUR_WORKER_DIRECTORY/training.sqlite3" --organization "$OPENTOUR_ORGANIZATION" \
+  freeze-public --workspace "$OPENTOUR_SLACK_WORKSPACE" --channel "$OPENTOUR_SLACK_CHANNEL" \
+  --actor "$OPENTOUR_SLACK_OWNER" --scan-generation "$GENERATION" --source-revision "$SOURCE_REVISION"
+```
+
+The command returns the committed `intake_revision` for private EVE capture. It preserves
+native development and protected case families. The observed development review supplies the
+generative error evidence. A parked, changed or withdrawn scan holds the freeze.
+
 ## Withdraw and close
 
 ```sh

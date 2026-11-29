@@ -18,7 +18,10 @@ from typing import Any
 
 from opentour_cell.pilot import learning_runs as lr
 from opentour_cell.pilot.eve_exchange import digest
+from opentour_cell.pilot.learning_mandate import PUBLIC_EVE_MANDATE
+from opentour_cell.pilot.readout import parse_manifest
 from opentour_cell.pilot.repair_bundle import _private_directory, _read
+from opentour_cell.pilot.training import PUBLIC_EVE_ENGAGEMENT
 
 DISCOVERY_FILE = "eve-discovery-scope.json"
 SELECTION = "eve-learning-selection.json"
@@ -240,6 +243,86 @@ class EveScanService:
             ).fetchone()
             _need(claimed is None or claimed[0] == spec["reservation_ref"])
 
+    def _public_freeze_scope(
+        self, actor: str, generation: int, source_revision: str
+    ) -> dict[str, Any]:
+        with self.current(actor, write=False) as scope, self.read_db() as db:
+            row = self.existing_row(db, scope["binding"])
+            _need(
+                scope["engagement_id"] == PUBLIC_EVE_ENGAGEMENT
+                and scope["mandate_id"] == PUBLIC_EVE_MANDATE
+                and scope["can_control"]
+                and row["state"] == "watching"
+                and row["generation"] == generation
+                and row["source"] == source_revision
+                and row["source_scope"] == scope["discovery_revision"]
+                and row["last_scan"] is not None
+                and row["problem"] is None
+            )
+            return scope
+
+    def freeze_public_intake(self, actor: str, generation: int, source_revision: str) -> str:
+        """Seal the exact admitted public source for an observed development evaluation."""
+        from opentour_cell.pilot import source_intake
+        from opentour_cell.pilot.intake_mcp import IntakePrincipal
+        from opentour_cell.pilot.learning_mandate import LearningMandates
+        from opentour_cell.pilot.live_authority import PrivateLiveAuthority
+
+        _need(type(generation) is int and generation > 0 and _HEX.fullmatch(source_revision))
+        scope = self._public_freeze_scope(actor, generation, source_revision)
+        handoff = parse_manifest(_read(_handoff_path(self.directory, scope, source_revision), 4096))
+        run_id = handoff["run_id"]
+        _need(isinstance(run_id, str) and re.fullmatch(r"learning-[0-9a-f]{40}", run_id))
+        workflow = scope["workflow"]
+        store = lr.LocalLearningRunGrant(self.directory / SELECTION).store
+        ledger = LearningMandates(self.directory, self.organization, PUBLIC_EVE_ENGAGEMENT)
+        live = PrivateLiveAuthority(self.directory, self.organization, workflow)
+        principal = IntakePrincipal(self.organization, actor, "slack")
+        location = self.directory / "workplace-snapshots" / source_revision
+        _private_directory(location)
+
+        def check_current(data: dict[str, Any]) -> None:
+            # The native freeze holds the same engagement write guard as the scan controls.
+            _need(self._public_freeze_scope(actor, generation, source_revision) == scope)
+            delegation = data.get("delegation", {})
+            _need(
+                delegation.get("run_id") == run_id
+                and data["workflow"] == workflow
+                and data["training_allowed"] is True
+                and type(data["training_expires_at"]) is int
+                and time.time() < data["training_expires_at"]
+                and data["development"]
+                and data["protected"]
+            )
+            admitted = ledger.check_run(run_id, actor=delegation["delegate"])
+            _need(
+                admitted["mandate_id"] == scope["mandate_id"]
+                and admitted["source_revision"] == source_revision
+            )
+            with live.guard(principal, workflow) as authorized:
+                _need(
+                    authorized.can_inspect
+                    and authorized.engagement_epoch == PUBLIC_EVE_ENGAGEMENT
+                    and authorized.dataset_ref == data["dataset_id"]
+                )
+
+        output = self.directory / (
+            "eve-public-frozen-"
+            + digest([scope["authority_revision"], generation, source_revision])
+            + ".json"
+        )
+        data = source_intake.freeze_intake(
+            store,
+            self.directory / f"cycle-source-{run_id}.json",
+            location / "trace.jsonl",
+            location / "correction.jsonl",
+            output,
+            before_publish=check_current,
+        )
+        revision = data["intake_revision"]
+        assert isinstance(revision, str)
+        return revision
+
     @staticmethod
     def row(db: sqlite3.Connection, grant: dict[str, Any]) -> sqlite3.Row:
         db.execute("INSERT OR IGNORE INTO watch(binding) VALUES(?)", (grant["binding"],))
@@ -377,6 +460,14 @@ class EveScanService:
                 return self.project(self.row(db, g), g)
 
 
+def _handoff_path(directory: Path, scope: dict[str, Any], source_revision: str) -> Path:
+    return (
+        directory
+        / "eve-discovery"
+        / ("public-source-" + digest([EveScanService.binding(scope), source_revision]) + ".json")
+    )
+
+
 def discover_sources(
     directory: Path, organization: str, config: Path, grant: dict[str, Any]
 ) -> str | None:
@@ -395,14 +486,30 @@ def discover_sources(
     # Native intake pins both the bounded catalog and the correction provenance.
     # It performs source admission only. A fit is a separate, Slack-authorized operation.
     try:
-        _, acquired, _ = autonomous_cycle._admit(
+        admission, acquired, grant_path = autonomous_cycle._admit(
             directory, cfg, store, ledger, scope, connection, workplace_context, agreement
         )
     except workplace_context.WorkplaceError as error:
         if str(error) == "workplace_resource_pair_missing":
             return None
         raise
-    return str(acquired["snapshot_revision"])
+    source_revision = str(acquired["snapshot_revision"])
+    if grant["engagement_id"] == PUBLIC_EVE_ENGAGEMENT:
+        run_id = admission["run_id"]
+        location = directory / "workplace-snapshots" / source_revision
+        _need(
+            grant["mandate_id"] == PUBLIC_EVE_MANDATE
+            and admission["source_revision"] == source_revision
+            and _HEX.fullmatch(source_revision)
+            and re.fullmatch(r"learning-[0-9a-f]{40}", run_id)
+            and grant_path == directory / f"cycle-source-{run_id}.json"
+            and acquired["trace_path"] == str(location / "trace.jsonl")
+            and acquired["correction_path"] == str(location / "correction.jsonl")
+        )
+        repair_workflow._record(
+            _handoff_path(directory, grant, source_revision), {"run_id": run_id}
+        )
+    return source_revision
 
 
 def installed(directory: Path) -> bool:
