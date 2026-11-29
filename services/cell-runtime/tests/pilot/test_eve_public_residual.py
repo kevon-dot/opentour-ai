@@ -1,19 +1,28 @@
 """Generated local fixtures for the operator-observed evidence verifier."""
 
 import hashlib
+import importlib
 import json
 from copy import deepcopy
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from opentour_cell.pilot import eve_task, eve_worker
 from opentour_cell.pilot import signed_records as sr
-from opentour_training.evaluation import eve_benchmark as eb
-from opentour_training.evaluation import eve_public_residual as live
-from opentour_training.training import eve_dev_capture as capture
-from test_eve_scan_capture import INTAKE, MAXIMUM, inputs
-from test_eve_scan_capture import inference as inference
-from test_eve_scan_capture import site as site
+
+# This worker-side fixture loads the CPU-safe training source and its generated capture input.
+# The standalone training environment does not include the worker or its signature verifier.
+ROOT = Path(__file__).resolve().parents[4]
+with pytest.MonkeyPatch.context() as paths:
+    paths.syspath_prepend(str(ROOT / "training" / "src"))
+    paths.syspath_prepend(str(ROOT / "training" / "tests" / "evaluation"))
+    eb = importlib.import_module("opentour_training.evaluation.eve_benchmark")
+    live = importlib.import_module("opentour_training.evaluation.eve_public_residual")
+    capture = importlib.import_module("opentour_training.training.eve_dev_capture")
+    generated = importlib.import_module("test_eve_scan_capture")
+INTAKE, MAXIMUM = generated.INTAKE, generated.MAXIMUM
+inputs, inference, site = generated.inputs, generated.inference, generated.site
 
 
 def sha(raw):
