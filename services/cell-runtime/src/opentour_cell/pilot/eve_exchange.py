@@ -255,8 +255,6 @@ class Exchange:
                 current[field] != row.get(field) for field in ("run_ref", "spec_digest", "version")
             ):
                 return False
-            if current["state"] in TERMINAL - {"held", state}:
-                return False
             if state == "completed" and step != current["total_steps"]:
                 raise ValueError("eve_candidate_receipt_required")
             if trainer_id is not None and current["trainer_id"] not in {None, trainer_id}:
@@ -278,6 +276,14 @@ class Exchange:
                 checkpoint is not None and checkpoint > completed
             ):
                 return False
+            if current["state"] in TERMINAL - {"held"}:
+                return (
+                    state == current["state"]
+                    and requested == current["requested"]
+                    and candidate_manifest_sha256 == current["candidate_manifest_sha256"]
+                    and (trainer_id is None or trainer_id == current["trainer_id"])
+                    and all(value is None or value == previous for value, previous in measurements)
+                )
             db.execute(
                 """UPDATE eve_jobs SET state=?,version=version+(state!=?),requested=?,
                    completed_steps=coalesce(?,completed_steps),checkpoint_step=coalesce(?,checkpoint_step),
