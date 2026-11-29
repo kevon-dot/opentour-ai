@@ -29,7 +29,9 @@ def existing_file(path: Path):
     stream = os.fdopen(fd, "rb")
     info = os.fstat(fd)
     if (
-        not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.geteuid()
+        not stat.S_ISREG(info.st_mode)
+        or info.st_nlink != 1
+        or info.st_uid != os.geteuid()
         or not os.fstatvfs(fd).f_flag & os.ST_RDONLY
     ):
         stream.close()
@@ -37,13 +39,15 @@ def existing_file(path: Path):
     return stream
 
 
-def prepare(work: Path, reservation_ref: str, spec_digest: str, trainer_id: str,
-            steps: int, deadline: int) -> str:
+def prepare(
+    work: Path, reservation_ref: str, spec_digest: str, trainer_id: str, steps: int, deadline: int
+) -> str:
     if (
         not re.fullmatch(r"fitexec-[a-f0-9]{40}", reservation_ref)
         or not re.fullmatch(r"[a-f0-9]{64}", spec_digest)
         or not re.fullmatch(r"[a-f0-9]{32}", trainer_id)
-        or not 8 <= steps <= 16 or deadline <= 0
+        or not 8 <= steps <= 16
+        or deadline <= 0
     ):
         raise ValueError("invalid fixed reservation")
     run_ref = "eve-" + digest([reservation_ref, spec_digest])[:32]
@@ -53,8 +57,10 @@ def prepare(work: Path, reservation_ref: str, spec_digest: str, trainer_id: str,
     for directory in (work, root, run, candidate):
         info = directory.stat()
         if (
-            directory != directory.resolve(strict=True) or not stat.S_ISDIR(info.st_mode)
-            or info.st_uid != os.geteuid() or info.st_mode & 0o077
+            directory != directory.resolve(strict=True)
+            or not stat.S_ISDIR(info.st_mode)
+            or info.st_uid != os.geteuid()
+            or info.st_mode & 0o077
             or not os.statvfs(directory).f_flag & os.ST_RDONLY
         ):
             raise ValueError("unsafe runner directory")
@@ -73,12 +79,17 @@ def prepare(work: Path, reservation_ref: str, spec_digest: str, trainer_id: str,
         settings = state["settings"]
         permit = settings["worker_permit"]
         if (
-            state["status"] != "completed" or state["run_id"] != trainer_id
-            or type(state["completed_steps"]) is not int or state["completed_steps"] != steps
-            or type(settings["steps"]) is not int or settings["steps"] != steps
-            or type(settings["deadline"]) is not int or settings["deadline"] != deadline
+            state["status"] != "completed"
+            or state["run_id"] != trainer_id
+            or type(state["completed_steps"]) is not int
+            or state["completed_steps"] != steps
+            or type(settings["steps"]) is not int
+            or settings["steps"] != steps
+            or type(settings["deadline"]) is not int
+            or settings["deadline"] != deadline
             or settings["output"] != str(candidate)
-            or permit["reservation_ref"] != reservation_ref or permit["spec_digest"] != spec_digest
+            or permit["reservation_ref"] != reservation_ref
+            or permit["spec_digest"] != spec_digest
         ):
             raise ValueError("trainer terms do not match")
         for name in ("manifest.json", *ADAPTER_FILES):
@@ -86,8 +97,12 @@ def prepare(work: Path, reservation_ref: str, spec_digest: str, trainer_id: str,
                 if name == "manifest.json" and os.fstat(handle.fileno()).st_size > 8 * 1024 * 1024:
                     raise ValueError("invalid candidate manifest")
         # Reuse the selected trainer's verifier for actual manifest and adapter bytes.
-        job = {"reservation_ref": reservation_ref, "spec_digest": spec_digest,
-               "spec": {"model_revision": BASE_REVISION}, "total_steps": steps}
+        job = {
+            "reservation_ref": reservation_ref,
+            "spec_digest": spec_digest,
+            "spec": {"model_revision": BASE_REVISION},
+            "total_steps": steps,
+        }
         return candidate_receipt(candidate, job, state)
 
 

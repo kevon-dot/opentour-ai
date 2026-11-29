@@ -4,17 +4,16 @@ import fcntl
 import hashlib
 import json
 import os
-from pathlib import Path
 import stat
 import subprocess
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 
 from opentour_cell.pilot.eve_exchange import digest, run_ref
 from opentour_training.training.eve_run import ADAPTER_FILES, Run, file_hashes
 from opentour_training.training.eve_sft import BASE_REVISION
-
 
 REPO = Path(__file__).resolve().parents[2]
 COMMAND = REPO / "training/profiles/prepare_eve_candidate_receipt.py"
@@ -36,11 +35,20 @@ class CandidateReadback(unittest.TestCase):
         self.run = Run(trainer)
         with self.run.worker() as acquired:
             self.assertTrue(acquired)
-            self.assertTrue(self.run.start({
-                "output": str(self.candidate), "steps": 8, "deadline": spec["deadline"],
-                "worker_permit": {"reservation_ref": self.reservation, "spec_digest": self.digest,
-                                  "database": str(self.root / "unavailable-on-receipt-side")},
-            }))
+            self.assertTrue(
+                self.run.start(
+                    {
+                        "output": str(self.candidate),
+                        "steps": 8,
+                        "deadline": spec["deadline"],
+                        "worker_permit": {
+                            "reservation_ref": self.reservation,
+                            "spec_digest": self.digest,
+                            "database": str(self.root / "unavailable-on-receipt-side"),
+                        },
+                    }
+                )
+            )
             with self.run.edit() as state:
                 self.trainer = state["run_id"]
                 state.update(status="completed", completed_steps=8)
@@ -48,14 +56,36 @@ class CandidateReadback(unittest.TestCase):
         for name in ADAPTER_FILES:
             (self.candidate / name).write_bytes(("generated " + name).encode())
         self.manifest = self.candidate / "manifest.json"
-        self.manifest.write_text(json.dumps({
-            "schema": "opentour.training.eve-rehearsal.v1", "base_revision": BASE_REVISION,
-            "reservation_ref": self.reservation, "reservation_digest": self.digest,
-            "run_id": self.trainer, "steps": 8, "adapter_files": file_hashes(self.candidate, ADAPTER_FILES),
-        }))
-        self.argv = [sys.executable, "-B", str(COMMAND), "--work", str(self.work),
-                     "--reservation-ref", self.reservation, "--spec-digest", self.digest,
-                     "--trainer-id", self.trainer, "--steps", "8", "--deadline", str(spec["deadline"])]
+        self.manifest.write_text(
+            json.dumps(
+                {
+                    "schema": "opentour.training.eve-rehearsal.v1",
+                    "base_revision": BASE_REVISION,
+                    "reservation_ref": self.reservation,
+                    "reservation_digest": self.digest,
+                    "run_id": self.trainer,
+                    "steps": 8,
+                    "adapter_files": file_hashes(self.candidate, ADAPTER_FILES),
+                }
+            )
+        )
+        self.argv = [
+            sys.executable,
+            "-B",
+            str(COMMAND),
+            "--work",
+            str(self.work),
+            "--reservation-ref",
+            self.reservation,
+            "--spec-digest",
+            self.digest,
+            "--trainer-id",
+            self.trainer,
+            "--steps",
+            "8",
+            "--deadline",
+            str(spec["deadline"]),
+        ]
 
     def read(self, verb="candidate-receipt", change=None, *, simulate_readonly=True):
         args = self.argv.copy()
@@ -75,10 +105,19 @@ with patch("os.statvfs", return_value=SimpleNamespace(f_flag=os.ST_RDONLY)), \
     runpy.run_path(sys.argv[0], run_name="__main__")
 """
             args = [*args[:2], "-c", wrapper, *args[2:]]
-        return subprocess.run(args, env={
-            "SSH_ORIGINAL_COMMAND": verb, "PATH": os.defpath,
-            "PYTHONPATH": str(REPO / "training/src") + os.pathsep + str(REPO / "services/cell-runtime/src"),
-        }, input=b"", capture_output=True, timeout=5)
+        return subprocess.run(
+            args,
+            env={
+                "SSH_ORIGINAL_COMMAND": verb,
+                "PATH": os.defpath,
+                "PYTHONPATH": str(REPO / "training/src")
+                + os.pathsep
+                + str(REPO / "services/cell-runtime/src"),
+            },
+            input=b"",
+            capture_output=True,
+            timeout=5,
+        )
 
     def assert_held(self, *args, **kwargs):
         actual = self.read(*args, **kwargs)
@@ -88,11 +127,20 @@ with patch("os.statvfs", return_value=SimpleNamespace(f_flag=os.ST_RDONLY)), \
 
     def test_duplicate_reads_only_emit_native_digest_and_leave_files_unmodified(self):
         def snapshot():
-            return {path.relative_to(self.work): (stat.S_IMODE(path.stat().st_mode),
-                    path.stat().st_mtime_ns, hashlib.sha256(path.read_bytes()).digest())
-                    for path in self.work.rglob("*") if path.is_file()}
+            return {
+                path.relative_to(self.work): (
+                    stat.S_IMODE(path.stat().st_mode),
+                    path.stat().st_mtime_ns,
+                    hashlib.sha256(path.read_bytes()).digest(),
+                )
+                for path in self.work.rglob("*")
+                if path.is_file()
+            }
+
         initial = snapshot()
-        expected = {"candidate_manifest_sha256": hashlib.sha256(self.manifest.read_bytes()).hexdigest()}
+        expected = {
+            "candidate_manifest_sha256": hashlib.sha256(self.manifest.read_bytes()).hexdigest()
+        }
         for _ in range(2):
             result = self.read()
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -102,15 +150,20 @@ with patch("os.statvfs", return_value=SimpleNamespace(f_flag=os.ST_RDONLY)), \
     def test_binding_cannot_be_changed_by_peer(self):
         for verb in ("", "fit", "candidate-receipt extra"):
             self.assert_held(verb)
-        for change in (("--reservation-ref", "another"), ("--spec-digest","0" * 64),
-                       ("--trainer-id","0" * 32), ("--steps","9"), ("--deadline","1")):
+        for change in (
+            ("--reservation-ref", "another"),
+            ("--spec-digest", "0" * 64),
+            ("--trainer-id", "0" * 32),
+            ("--steps", "9"),
+            ("--deadline", "1"),
+        ):
             self.assert_held(change=change)
         with self.run.edit() as state:
             state["settings"]["worker_permit"]["spec_digest"] = "0" * 64
         self.assert_held()
 
     def test_incomplete_busy_or_missing_state_never_publishes(self):
-        for name in ("worker.lock","state.lock"):
+        for name in ("worker.lock", "state.lock"):
             with (self.run.directory / name).open("rb") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX)
                 self.assert_held()
@@ -149,8 +202,13 @@ with patch("os.statvfs", return_value=SimpleNamespace(f_flag=os.ST_RDONLY)), \
         source = Path(alias.name) / "adapter"
         target = self.candidate / ADAPTER_FILES[1]
         source.write_bytes(target.read_bytes())
-        env = {"PATH": "/usr/sbin:/usr/bin:/bin", "SSH_ORIGINAL_COMMAND": "candidate-receipt",
-               "PYTHONPATH": str(REPO / "training/src") + os.pathsep + str(REPO / "services/cell-runtime/src")}
+        env = {
+            "PATH": "/usr/sbin:/usr/bin:/bin",
+            "SSH_ORIGINAL_COMMAND": "candidate-receipt",
+            "PYTHONPATH": str(REPO / "training/src")
+            + os.pathsep
+            + str(REPO / "services/cell-runtime/src"),
+        }
         setup = """
 import json, os, subprocess, sys
 work, source, target, uid, gid, env, *command = sys.argv[1:]
@@ -168,15 +226,38 @@ mount("--bind", source, target)
 second = read()
 print(json.dumps([first, second]))
 """
-        actual = subprocess.run([*sudo, "unshare", "--mount", "--propagation", "private", "--",
-                                 sys.executable, "-I", "-B", "-c", setup, str(self.work), str(source),
-                                 str(target), str(os.getuid()), str(os.getgid()), json.dumps(env), *self.argv],
-                                capture_output=True, text=True, timeout=12)
+        actual = subprocess.run(
+            [
+                *sudo,
+                "unshare",
+                "--mount",
+                "--propagation",
+                "private",
+                "--",
+                sys.executable,
+                "-I",
+                "-B",
+                "-c",
+                setup,
+                str(self.work),
+                str(source),
+                str(target),
+                str(os.getuid()),
+                str(os.getgid()),
+                json.dumps(env),
+                *self.argv,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=12,
+        )
         self.assertEqual(actual.returncode, 0, actual.stderr)
         accepted, rejected = json.loads(actual.stdout)
         self.assertEqual(accepted[0], 0)
-        self.assertEqual(json.loads(accepted[1]), {
-            "candidate_manifest_sha256": hashlib.sha256(self.manifest.read_bytes()).hexdigest()})
+        self.assertEqual(
+            json.loads(accepted[1]),
+            {"candidate_manifest_sha256": hashlib.sha256(self.manifest.read_bytes()).hexdigest()},
+        )
         self.assertEqual(rejected, [1, ""])
 
     def test_wrong_manifest_lineage_is_refused(self):
