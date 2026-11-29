@@ -44,7 +44,9 @@ MODULES = (
     "opentour_cell/pilot/cycle_worker.py",
     "opentour_cell/pilot/eve_authority.py",
     "opentour_cell/pilot/eve_exchange.py",
+    "opentour_cell/pilot/eve_reservation_entry.py",
     "opentour_cell/pilot/eve_scan.py",
+    "opentour_cell/pilot/eve_task.py",
     "opentour_cell/pilot/eve_learning_service.py",
     "opentour_cell/pilot/approval_inbox.py",
     "opentour_cell/pilot/learning_mandate.py",
@@ -148,6 +150,8 @@ ASSETS = {
     "pilot-release-outbox.md": f"{CELL}/docs/pilot-release-outbox.md",
     "pilot-learning-mandate.md": f"{CELL}/docs/pilot-learning-mandate.md",
     "pilot-fit-dispatch.md": f"{CELL}/docs/pilot-fit-dispatch.md",
+    "pilot-eve-reservation.md": f"{CELL}/docs/pilot-eve-reservation.md",
+    "pilot-eve-worker.md": f"{CELL}/docs/pilot-eve-worker.md",
     "pilot-learning-runs.md": f"{CELL}/docs/pilot-learning-runs.md",
     "templates/pilot-learning-mandate.template.json": (
         f"{CELL}/examples/pilot-learning-mandate.template.json"
@@ -246,6 +250,7 @@ COMMANDS = {
     "bundle": ("repair_bundle", "main"),
     "mcp-intake": ("intake_local", "main"),
     "learning-runs": ("learning_runs", "main"),
+    "eve-reservation": ("eve_reservation_entry", "main"),
     "live-reader": ("live_reader", "main"),
     "historical-worker": ("historical_worker", "main"),
     "starter-benchmark-worker": ("starter_benchmark_worker", "main"),
