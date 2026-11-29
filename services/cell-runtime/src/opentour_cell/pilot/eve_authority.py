@@ -18,6 +18,7 @@ from opentour_cell.pilot import learning_runs as lr
 from opentour_cell.pilot.eve_exchange import Exchange, digest, run_ref
 from opentour_cell.pilot.learning_mandate import LearningMandates
 from opentour_cell.pilot.mandate_fit_ledger import MandateFitLedger
+from opentour_cell.pilot.operating_point import digest as plan_digest
 from opentour_cell.pilot.repair_bundle import _read
 from opentour_cell.pilot.slack_learning import LearningScope
 
@@ -25,6 +26,7 @@ CAP_FILE = "eve-spend-mandate.json"
 SELECTION_FILE = "eve-learning-selection.json"
 REGISTRY_FILE = "pilot-issuer-registry.json"
 EVE = "b4965c4acbb27299078e4f97171530644fcc839f"
+EVE_TASK = "eve.question-evidence.v1"
 REF_FIELDS = {
     "tenant",
     "engagement_id",
@@ -134,6 +136,52 @@ def parse_grant(payload: dict[str, object], now: float, *, read_only: bool = Fal
     )
 
 
+def _signed_grant(directory: Path, *, read_only: bool = False) -> Grant:
+    from opentour_cell.pilot.signed_records import (
+        MAX_CONFIG_BYTES,
+        SPEND_MANDATE_PURPOSE,
+        PilotVerifier,
+    )
+
+    raw = _read(directory / CAP_FILE, 32768)
+    registry = _read(directory / REGISTRY_FILE, MAX_CONFIG_BYTES)
+    return parse_grant(
+        PilotVerifier(registry).verify(raw, SPEND_MANDATE_PURPOSE),
+        time.time(),
+        read_only=read_only,
+    )
+
+
+def _check_record(grant: Grant, execution_id: str, record: fd.Json) -> None:
+    """Match the dispatcher's canonical record to every overlapping signed dimension."""
+    spec = grant.spec
+    bound, model = record["bound"], record["model"]
+    if (
+        execution_id != grant.reservation_ref
+        or record["intent_digest"] != spec["fit_intent_digest"]
+        or ("eve_proposal_digest" in record and record["eve_proposal_digest"] != digest(spec))
+        or record["development_digest"] != spec["development_sha256"]
+        or ("source_snapshot" in spec and record.get("snapshot_ref") != spec["source_snapshot"])
+        or record["tenant"] != spec["tenant"]
+        or record["engagement"] != spec["engagement_id"]
+        or record["mandate_id"] != spec["mandate_id"]
+        or record["mandate_revision"] != spec["mandate_revision"]
+        or record["owner_id"] != grant.reviewer
+        or record["payer"] != spec["payer_ref"]
+        or "plan-" + record["plan_revision"][:40] != grant.plan_ref
+        or record["benchmark_revision"] != grant.benchmark_ref
+        or model["route"] != "local_open_weight"
+        or model["immutable_revision"] != EVE
+        or model["account_or_host"] != spec["host_ref"]
+        or bound["currency"] != "USD"
+        or bound["maximum_minor_units"] != grant.max_cents
+        or bound["maximum_steps"] != spec["steps"]
+        or bound["maximum_rows"] != spec["max_rows"]
+        or bound["maximum_seconds"] != spec["deadline"] - spec["starts_at"]
+    ):
+        raise ValueError("eve_fit_reservation_changed")
+
+
 class EveAuthority:
     def __init__(self, directory: Path, organization: str, workspace: str, channel: str) -> None:
         self.directory = directory
@@ -144,19 +192,7 @@ class EveAuthority:
         return os.path.lexists(self.directory / SELECTION_FILE)
 
     def _grant(self, *, read_only: bool = False) -> Grant:
-        from opentour_cell.pilot.signed_records import (
-            MAX_CONFIG_BYTES,
-            SPEND_MANDATE_PURPOSE,
-            PilotVerifier,
-        )
-
-        raw = _read(self.directory / CAP_FILE, 32768)
-        registry = _read(self.directory / REGISTRY_FILE, MAX_CONFIG_BYTES)
-        return parse_grant(
-            PilotVerifier(registry).verify(raw, SPEND_MANDATE_PURPOSE),
-            time.time(),
-            read_only=read_only,
-        )
+        return _signed_grant(self.directory, read_only=read_only)
 
     def _reservation(
         self, grant: Grant, *, read_only: bool = False
@@ -168,30 +204,10 @@ class EveAuthority:
         entry = ledger.get(grant.reservation_ref)
         if entry is None:
             raise ValueError("eve_fit_reservation_required")
-        record, execution = entry.record, entry.execution
-        bound, model = record["bound"], record["model"]
+        _check_record(grant, entry.execution_id, entry.record)
+        execution = entry.execution
         if (
-            entry.execution_id != grant.reservation_ref
-            or record["intent_digest"] != spec["fit_intent_digest"]
-            or record["development_digest"] != spec["development_sha256"]
-            or ("source_snapshot" in spec and record.get("snapshot_ref") != spec["source_snapshot"])
-            or record["tenant"] != spec["tenant"]
-            or record["engagement"] != spec["engagement_id"]
-            or record["mandate_id"] != spec["mandate_id"]
-            or record["mandate_revision"] != spec["mandate_revision"]
-            or record["owner_id"] != grant.reviewer
-            or record["payer"] != spec["payer_ref"]
-            or "plan-" + record["plan_revision"][:40] != grant.plan_ref
-            or record["benchmark_revision"] != grant.benchmark_ref
-            or model["route"] != "local_open_weight"
-            or model["immutable_revision"] != EVE
-            or model["account_or_host"] != spec["host_ref"]
-            or bound["currency"] != "USD"
-            or bound["maximum_minor_units"] != grant.max_cents
-            or bound["maximum_steps"] != spec["steps"]
-            or bound["maximum_rows"] != spec["max_rows"]
-            or bound["maximum_seconds"] != spec["deadline"] - spec["starts_at"]
-            or (not read_only and execution.charged_minor_units != grant.max_cents)
+            (not read_only and execution.charged_minor_units != grant.max_cents)
             or (not read_only and execution.cancel_requested)
             or (
                 not read_only
@@ -270,8 +286,9 @@ class EveAuthority:
         ledger.transition(entry.execution_id, version=ex.version, execution=next_state, event=event)
 
     @contextmanager
-    def current(self, scope: LearningScope, *, write: bool) -> Iterator[Grant]:
-        grant = self._grant(read_only=not write)
+    def _current_plan(
+        self, scope: LearningScope, grant: Grant, *, write: bool
+    ) -> Iterator[tuple[lr.LearningPlan, bool]]:
         spec = grant.spec
         if (
             scope != scope_from(spec)
@@ -319,17 +336,145 @@ class EveAuthority:
                 or plan.model_route_ref != "eve-24b-qlora"
             ):
                 raise ValueError("eve_proposal_changed")
+            yield plan, {"start", "cancel"} <= enrolled.permissions
+
+    @contextmanager
+    def current(self, scope: LearningScope, *, write: bool) -> Iterator[Grant]:
+        grant = self._grant(read_only=not write)
+        with self._current_plan(scope, grant, write=write) as (_, permits_control):
             _, entry = self._reservation(grant, read_only=not write)
             if entry.execution.stage == fd.Stage.RESERVED:
                 self._check_scan(grant, claim=False)
             yield replace(
                 grant,
-                can_control={"start", "cancel"} <= enrolled.permissions
-                and time.time() < spec["deadline"]
+                can_control=permits_control
+                and time.time() < grant.spec["deadline"]
                 and not entry.execution.cancel_requested
                 and entry.execution.stage
                 in {fd.Stage.RESERVED, fd.Stage.SUBMITTING, fd.Stage.RUNNING},
             )
+
+
+class _EveReservationDispatcher(fd.FitDispatcher):
+    """Validate the signed EVE price before preflight and again inside the native charge."""
+
+    def _authorize(self, record: fd.Json) -> str:
+        try:
+            from opentour_cell.pilot.signed_records import PilotRecordRefused
+        except ImportError as error:
+            raise fd.DispatchError("eve_reservation_unauthorized") from error
+
+        assert isinstance(self.ledger, MandateFitLedger)
+        native = self.ledger.mandates
+        try:
+            grant = _signed_grant(native.directory)
+            spec = grant.spec
+            if (
+                "scan_generation" not in spec
+                or spec["engagement_id"] != native.engagement
+                or record["model"]["task"] != EVE_TASK
+            ):
+                raise ValueError("eve_source_bound_reservation_required")
+            _check_record(grant, record["execution_id"], record)
+            current = EveAuthority(
+                native.directory, native.organization, spec["workspace"], spec["channel"]
+            )
+            # The native ledger already holds the engagement's write guard at commit. A read
+            # guard here observes its current enrollment without taking a second writer lock.
+            with current._current_plan(scope_from(spec), grant, write=False) as (
+                plan,
+                permits_control,
+            ):
+                if not permits_control or plan_digest(plan.document()) != record["plan_revision"]:
+                    raise ValueError("eve_permission_changed")
+                current._check_scan(grant, claim=False)
+            return digest(spec)
+        except (
+            ImportError,
+            OSError,
+            sqlite3.Error,
+            ValueError,
+            KeyError,
+            TypeError,
+            PilotRecordRefused,
+        ) as error:
+            raise fd.DispatchError("eve_reservation_unauthorized") from error
+
+    def _admission_record(
+        self, request: fd.DispatchRequest, expected_id: str | None
+    ) -> tuple[fd.Json, fd._Authority]:
+        record, standing = super()._admission_record(request, expected_id)
+        # Image, protected split and absolute deadline are signed but not fields of the
+        # dispatch intent. Preserve their original commitment in the native reservation.
+        record["eve_proposal_digest"] = self._authorize(record)
+        return record, standing
+
+    def _recheck(self, record: fd.Json, usage: fd.LedgerUsage) -> None:
+        super()._recheck(record, usage)
+        self._authorize(record)
+
+    @staticmethod
+    def _require_pending(entry: fd.LedgerEntry) -> None:
+        if "eve_proposal_digest" not in entry.record:
+            raise fd.DispatchError("eve_reservation_unauthorized")
+        bound = entry.record.get("bound")
+        if (
+            entry.execution.stage != fd.Stage.RESERVED
+            or entry.execution.cancel_requested
+            or entry.execution.hold_reason
+            or not isinstance(bound, dict)
+            or entry.execution.charged_minor_units != bound.get("maximum_minor_units")
+        ):
+            raise fd.DispatchError("eve_reservation_inactive")
+
+    def _get(self, execution_id: str) -> fd.LedgerEntry | None:
+        entry = super()._get(execution_id)
+        if entry is not None:
+            self._require_pending(entry)
+            self._authorize(entry.record)
+        return entry
+
+    def _admit(
+        self,
+        request: fd.DispatchRequest,
+        client: str,
+        operation_key: str,
+        *,
+        expected_id: str | None = None,
+    ) -> fd.LedgerEntry:
+        entry = super()._admit(request, client, operation_key, expected_id=expected_id)
+        # Native retries return the actual existing row without rerunning the new-charge check.
+        self._require_pending(entry)
+        if entry.replayed:
+            self._authorize(entry.record)
+        return entry
+
+
+def reservation_dispatcher(
+    dispatcher: fd.FitDispatcher, request: fd.DispatchRequest
+) -> fd.FitDispatcher:
+    """Choose the checked reserve-only port for the EVE task or its pinned base model."""
+    if request.binding.immutable_revision != EVE and request.binding.task != EVE_TASK:
+        return dispatcher
+    ledger = dispatcher.ledger
+    if (
+        not isinstance(ledger, MandateFitLedger)
+        or not isinstance(dispatcher.mandates, LearningMandates)
+        or dispatcher.mandates.path != ledger.mandates.path
+        or dispatcher.mandates.scope != ledger.mandates.scope
+    ):
+        raise lr.LedgerHold("fit_intent_requires_reconciliation")
+    return _EveReservationDispatcher(
+        ledger=ledger,
+        mandates=dispatcher.mandates,
+        preflight=dispatcher.preflight,
+        routing=dispatcher.routing,
+        evidence=dispatcher.evidence,
+        development=dispatcher.development,
+        worker_id=dispatcher.worker_id,
+        clock=dispatcher.clock,
+        lease_seconds=dispatcher.lease_seconds,
+    )
 
 
 def scope_from(spec: dict[str, Any]) -> LearningScope:

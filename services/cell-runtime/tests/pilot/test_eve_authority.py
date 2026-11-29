@@ -27,7 +27,8 @@ def private(path: Path, value: bytes):
 def approved(tmp_path, kit: Kit, request):  # noqa: F811
     site = Site(tmp_path)
     site.authorize(ea.SELECTION_FILE.removesuffix(".json"))
-    plan_source, reserved_source = getattr(request, "param", ("source-v1", "source-v1"))
+    fixture = getattr(request, "param", ("source-v1", "source-v1"))
+    plan_source, reserved_source = fixture[:2]
     plan = replace(site.plan(plan_source), model_route_ref="eve-24b-qlora")
     site.publish(plan)
     now = int(time.time())
@@ -90,7 +91,8 @@ def approved(tmp_path, kit: Kit, request):  # noqa: F811
             "maximum_rows": 12,
         },
     }
-    ledger.reserve(record, client="fixture", operation_key="fixture", recheck=lambda _: None)
+    if len(fixture) == 2 or fixture[2]:
+        ledger.reserve(record, client="fixture", operation_key="fixture", recheck=lambda _: None)
     payload = {
         "profile_version": "1.0",
         "tenant": site.tenant,
