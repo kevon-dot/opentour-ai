@@ -20,6 +20,20 @@ Every command prints one bounded JSON line: states, digests, counts and fixed re
 prints a case, an answer, a prediction or a raw exception. The exit code is `0` on success
 (`completed`, `reproduced`, `recomputed`, `stageable`) and `2` on any hold.
 
+For the authored EVE rehearsal, `prepare-host-inputs` uses the same private worker configuration
+to prepare the two content-addressed JSON files the pinned trainer reads. The training grant must
+allow the trainer fields `case_ref`, `family_ref`, `messages` and `answer`.
+
+```sh
+python -m opentour_cell.pilot.eve_worker prepare-host-inputs --config /private/eve-worker/eve-worker.json
+```
+
+The worker writes owner-only files under `eve-host-inputs/` beside its configuration. The command
+reports the two file hashes, the frozen benchmark manifest hash, a connector intent digest and the
+development row count. The protected membership file contains fingerprints. Successful preparation
+has no effect on the rental, reservation or Slack state. The installed scan still needs to
+produce a priced native dispatch record that binds these exact file hashes.
+
 ## What each step does
 
 | Step | Module | What it checks or produces |
