@@ -211,7 +211,7 @@ class EveAuthority:
         return _signed_grant(self.directory, read_only=read_only)
 
     def _reservation(
-        self, grant: Grant, *, read_only: bool = False, pending_admission: bool = False
+        self, grant: Grant, *, read_only: bool = False, require_current_intake: bool = False
     ) -> tuple[MandateFitLedger, fd.LedgerEntry]:
         """Bind the Slack request to the dispatcher's existing priced reservation."""
         spec = grant.spec
@@ -222,7 +222,7 @@ class EveAuthority:
             raise ValueError("eve_fit_reservation_required")
         _check_record(grant, entry.execution_id, entry.record)
         execution = entry.execution
-        if execution.stage == fd.Stage.RESERVED or pending_admission:
+        if execution.stage == fd.Stage.RESERVED or require_current_intake:
             _require_public_intake(self.directory, spec, entry.record.get("eve_intake_revision"))
         if (
             (not read_only and execution.charged_minor_units != grant.max_cents)
@@ -252,7 +252,7 @@ class EveAuthority:
     def proposed_run(self, grant: Grant) -> str | None:
         """Project a current scanner-bound reservation without claiming it."""
         if grant.spec["engagement_id"] == PUBLIC_EVE_ENGAGEMENT:
-            self._reservation(grant, read_only=True, pending_admission=True)
+            self._reservation(grant, read_only=True, require_current_intake=True)
         if "scan_generation" not in grant.spec:
             return None
         self._check_scan(grant, claim=False)
@@ -260,7 +260,7 @@ class EveAuthority:
 
     def claim(self, grant: Grant, *, pending_admission: bool = True) -> None:
         """Claim one already charged execution after the Slack HMAC has been verified."""
-        ledger, entry = self._reservation(grant, pending_admission=pending_admission)
+        ledger, entry = self._reservation(grant, require_current_intake=pending_admission)
         self._check_scan(grant, claim=True)
         if entry.execution.stage == fd.Stage.RESERVED:
             job = run_ref(grant.reservation_ref, grant.spec)
@@ -280,30 +280,39 @@ class EveAuthority:
             )
 
     def acknowledge(self, grant: Grant, job: dict[str, Any], *, finished: bool) -> None:
-        ledger, entry = self._reservation(grant, read_only=True)
+        # Active acknowledgement precedes permit renewal. Terminal accounting records prior use.
+        ledger, entry = self._reservation(
+            grant, read_only=True, require_current_intake=not finished
+        )
         ex = entry.execution
         if ex.job_ref != job["run_ref"]:
             raise ValueError("eve_fit_reservation_changed")
-        if finished:
-            if ex.stage in {fd.Stage.HELD, fd.Stage.SETTLED}:
-                return
-            # A terminal optimizer receipt does not measure provider charges. Preserve the
-            # full charge until the authorized reconciler supplies the provider's bill.
-            next_state = replace(
+        if ex.stage == fd.Stage.SUBMITTING and job["trainer_id"]:
+            # A terminal receipt may carry the first observation of the exact trainer.
+            entry = ledger.transition(
+                entry.execution_id,
+                version=ex.version,
+                execution=replace(ex, stage=fd.Stage.RUNNING, evidence_ref=job["run_ref"]),
+                event="eve_trainer_acknowledged",
+            )
+            ex = entry.execution
+        if not finished or ex.stage in {fd.Stage.HELD, fd.Stage.SETTLED}:
+            return
+        # A terminal optimizer receipt does not measure provider charges. Preserve the
+        # full charge until the authorized reconciler supplies the provider's bill.
+        ledger.transition(
+            entry.execution_id,
+            version=ex.version,
+            execution=replace(
                 ex,
                 stage=fd.Stage.HELD,
                 hold_reason="usage_unverifiable",
                 lease_until=0,
                 lease_owner="",
                 evidence_ref=job["run_ref"],
-            )
-            event = "eve_trainer_finished_awaiting_usage"
-        else:
-            if ex.stage != fd.Stage.SUBMITTING or not job["trainer_id"]:
-                return
-            next_state = replace(ex, stage=fd.Stage.RUNNING, evidence_ref=job["run_ref"])
-            event = "eve_trainer_acknowledged"
-        ledger.transition(entry.execution_id, version=ex.version, execution=next_state, event=event)
+            ),
+            event="eve_trainer_finished_awaiting_usage",
+        )
 
     @contextmanager
     def _current_plan(

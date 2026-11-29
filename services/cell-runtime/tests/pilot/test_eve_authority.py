@@ -589,12 +589,27 @@ def test_public_slack_retry_rechecks_unadmitted_intake(approved, monkeypatch, ch
     queued = start()
     assert start() == queued
     assert ledger.get(reservation) == claimed
+    before = exchange.get(reservation)["permit_until"]
+    now = time.time() + 1
+    monkeypatch.setattr(ea.time, "time", lambda: now)
+    ea.renew_host_permit(site.directory, site.tenant)
+    allowed = exchange.get(reservation)["permit_until"]
+    assert allowed > before
     source_intake.withdraw_intake(site.store, _TRAINING_ATTESTATION)
     assert start() == queued
     assert service.plan(scope).current_run == queued.run_ref
     assert not service.plan(scope).can_improve
+    now += 1
+    ea.renew_host_permit(site.directory, site.tenant)
     row = exchange.get(reservation)
+    assert row["state"] == "queued" and row["trainer_id"] is None
+    assert row["permit_until"] == allowed
+    assert ledger.get(reservation) == claimed
     assert exchange.observe(row, "running", trainer_id="generated-trainer", step=1, seconds=2)
+    now += 1
+    ea.renew_host_permit(site.directory, site.tenant)
+    assert exchange.get(reservation)["permit_until"] == allowed
+    assert ledger.get(reservation).execution.stage == fd.Stage.SUBMITTING
 
     def control(action):
         current = service.status(scope, queued.run_ref)
@@ -606,3 +621,12 @@ def test_public_slack_retry_rechecks_unadmitted_intake(approved, monkeypatch, ch
     assert service.status(scope, queued.run_ref).completed_steps == 1
     assert control("pause").state == "pausing"
     assert control("stop").state == "stopping"
+    assert exchange.observe(exchange.get(reservation), "stopped")
+    ea.renew_host_permit(site.directory, site.tenant)
+    accounted = ledger.get(reservation).execution
+    assert accounted.stage == fd.Stage.HELD
+    assert accounted.hold_reason == "usage_unverifiable"
+    assert accounted.charged_minor_units == spec["max_cents"]
+    assert exchange.unreported() == []
+    ea.renew_host_permit(site.directory, site.tenant)
+    assert ledger.get(reservation).execution == accounted
