@@ -2,36 +2,48 @@
 
 The operator prepares the public files. Each key holder takes part when their device or signature is needed. The public EVE rehearsal uses its own engagement ID and owner.
 
-## Four-key public rehearsal
+## Managed signing for the public rehearsal
 
-The owner approved one isolated `public-eve-rehearsal` with registry
-`public-eve-rehearsal-issuers`. Use one PIV token each for the root, custodian,
-independent evaluator and benchmark auditor. Keep one separate owner key in the
-owner's device keystore. Use the five primary/owner filenames in the table
-below and confirm each fingerprint independently. The public signing window
-must be current and can last at most seven days. The standard template still
-requires the four separate backup devices.
+The owner approved one isolated training rehearsal `public-eve-rehearsal`
+with registry `public-eve-rehearsal-training-issuers`. The sole operator
+controls two Google Cloud HSM `EC_SIGN_P256_SHA256` versions for the root
+and custodian plus a separate owner key on their device. Give the worker a
+runtime identity with zero Cloud KMS signing or impersonation permissions.
+Independently confirm the three public fingerprints against the exact key
+versions and device. The current public signing window can last at most seven
+days. The standard template uses separate offline devices including backups.
 
 ```sh
-.venv/bin/python tools/pilot_ceremony.py template --four-key-public public-inputs
+.venv/bin/python tools/pilot_ceremony.py template --managed-public public-inputs
 ```
 
 The public template pre-fills the profile, scope and permitted consent
-purposes. Enter the ceremony timestamps and five confirmed fingerprints. The
+purposes. Enter the ceremony timestamps and three confirmed fingerprints. The
 remaining commands use the same signature and first-start verification
-procedure, with one root public key and three issuer public keys in the
-registry. Build and verify a dedicated worker release with this root pin for
-the public engagement. The owner and custodian still co-sign the engagement
-authority. Real training and eligible release each require their own approval
-in private Slack. The approved Google Cloud window is capped at $10 all-in
-and four hours.
+procedure, with one root public key and one custodian key in the
+registry. Obtain canonical DER SubjectPublicKeyInfo from each exact enabled HSM
+version and verify the independently confirmed fingerprint. On the operator
+workstation, sign each reviewed transcript using SHA-256 on the original
+bytes. Supply the resulting DER ECDSA signatures to the existing assembly
+command. The assembly checks each signature against its confirmed public key
+and the original transcript before emitting the unchanged ES256 envelopes.
+Build and verify a dedicated worker release with this root pin. Both the owner
+and custodian keys sign the engagement authority. Use the real approval in
+private Slack for one fit. The scope excludes assessor enrollment and sentinel
+signatures. Configure the site without a release recipient, approval requests,
+Zapier or a release hook. Record the benchmark as operator-scored. Independent
+assessor custody and release belong to the later independent phase. The
+approved GPU window is capped at $10 all-in and four hours. Verify custody,
+retirement and the GPU quote before provisioning.
+
+[Cloud HSM algorithms](https://docs.cloud.google.com/kms/docs/algorithms) · [Signature retrieval](https://docs.cloud.google.com/kms/docs/create-validate-signatures) · [Cloud KMS IAM](https://docs.cloud.google.com/kms/docs/iam)
 
 On a Mac with Secure Enclave, the owner can use a locally operated P-256
 signer with user presence. Keep its device-bound handle outside the shared
 kit. Confirm the enrollment transcript and its SHA-256 before signing. Only
 the public key and detached signature go back to the ceremony operator.
 
-## What to bring
+## Roles and files
 
 | Role | Devices or key | Public-key filenames |
 | --- | --- | --- |
@@ -43,7 +55,7 @@ the public key and detached signature go back to the ceremony operator.
 
 The standard template uses eight PIV-capable devices. Each backup generates its own key. The owner can use their existing supported device. Name the custodians, the evaluator, the auditor and the owner in the dated private ceremony record. The evaluator controls their own devices independently of the worker operator.
 
-## Each holder generates and confirms their public key
+## Standard offline ceremony
 
 Use an offline workstation with the vendor tools. For a new, dedicated YubiKey PIV device, the holder checks its serial and confirms slot `9c` is unused before generating anything. A populated slot must be preserved. On a new device, use the interactive `ykman piv access change-pin`, `change-puk` and `change-management-key --generate --protect` operations to establish private custody. The holder enters those values at their own terminal. [YubiKey Manager PIV commands](https://docs.yubico.com/software/yubikey/tools/ykman/PIV_Commands.html)
 
