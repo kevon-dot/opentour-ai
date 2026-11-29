@@ -85,7 +85,9 @@ class RemoteExchangeQualification(unittest.TestCase):
         self.assertEqual(first["state"], "queued")
         claimed_at = self.exchange.get(self.ref)["launched_at"]
         self.assertIsNotNone(claimed_at)
-        self.assertEqual(self.call(), first)  # recover a dropped poll response
+        # A repeated poll proves one controller claim. An actual remote launcher
+        # must still deduplicate the delivered generation across a crash.
+        self.assertEqual(self.call(), first)
         self.assertEqual(self.exchange.get(self.ref)["launched_at"], claimed_at)
         self.assertEqual(self.report(first, "running", 1)["state"], "running")
         self.assertEqual(self.report(first, "running", 1), {"refused": True})
@@ -120,6 +122,43 @@ class RemoteExchangeQualification(unittest.TestCase):
         self.assertEqual(self.call()["state"], "stopped")
         self.assertEqual(list(self.base.rglob("*.sqlite3")), [self.exchange.path])
         self.assertEqual(list(self.runner.iterdir()), [])
+
+    def test_concurrent_stop_wins_before_launch_claim(self):
+        # Seed only a fresh generated host heartbeat so the native Stop is valid.
+        self.exchange.observe(self.row, "queued")
+        claim = self.exchange.begin_launch
+
+        def stop_before_claim(row):
+            self.exchange.control(self.ref, "stop", row["revision"], "stop-before-claim")
+            return claim(row)
+
+        with patch.object(self.exchange, "begin_launch", side_effect=stop_before_claim):
+            self.assertEqual(self.call(), {"refused": True})
+        self.assertEqual(self.call()["state"], "stopping")
+        self.assertEqual(self.exchange.get(self.ref)["launched"], -1)
+
+    def test_expiry_between_poll_and_launch_claim(self):
+        claim = self.exchange.begin_launch
+        with patch("time.time", return_value=self.now) as clock:
+            def expire_before_claim(row):
+                clock.return_value = row["permit_until"] + 1
+                return claim(row)
+
+            with patch.object(self.exchange, "begin_launch", side_effect=expire_before_claim):
+                self.assertEqual(self.call(), {"refused": True})
+        self.assertEqual(self.exchange.get(self.ref)["launched"], -1)
+
+    def test_expiry_wins_after_successful_claim_before_reply(self):
+        claim = self.exchange.begin_launch
+        with patch("time.time", return_value=self.now) as clock:
+            def expire_after_claim(row):
+                acquired = claim(row)
+                clock.return_value = row["permit_until"] + 1
+                return acquired
+
+            with patch.object(self.exchange, "begin_launch", side_effect=expire_after_claim):
+                self.assertEqual(self.call(), {"refused": True})
+        self.assertEqual(self.exchange.get(self.ref)["launched"], self.row["version"])
 
     @unittest.skipUnless(sys.platform == "linux", "requires Linux network namespaces")
     def test_offline_child_returns_progress_through_supervisor(self):

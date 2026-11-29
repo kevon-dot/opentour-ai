@@ -49,6 +49,18 @@ class FixturePort:
         if message["op"] == "poll" and set(message) == common:
             if row["state"] in {"queued", "resuming"}:
                 self.exchange.begin_launch(row)
+                # A false claim can mean a repeat poll, a concurrent Stop, or
+                # expiry. Only redeliver the same still-live claimed generation.
+                current = self.exchange.get(self.reservation)
+                if (
+                    current is None
+                    or current["revision"] != row["revision"]
+                    or current["state"] != row["state"]
+                    or current["launched"] != current["version"]
+                    or time.time() >= min(current["permit_until"], current["deadline"])
+                ):
+                    raise ValueError("launch_no_longer_current")
+                row = current
             return {
                 "state": row["state"],
                 "revision": row["revision"],
