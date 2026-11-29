@@ -50,7 +50,7 @@ class CeremonyError(ValueError):
 
 
 def blank_manifest(*, four_key_public: bool = False) -> bytes:
-    manifest = {
+    manifest: dict[str, object] = {
         "registry_id": None,
         "engagement_id": None,
         "issued_at": None,
