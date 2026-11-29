@@ -344,6 +344,15 @@ def test_completed_candidate_receipt_survives_reopen_and_legacy_rows_stay_unboun
         ex.observe(
             initial, "completed", step=7, trainer_id="trainer", candidate_manifest_sha256=proof
         )
+    with pytest.raises(ValueError, match="receipt_required"):
+        ex.observe(
+            initial | {"total_steps": 1},
+            "completed",
+            step=1,
+            trainer_id="trainer",
+            candidate_manifest_sha256=proof,
+        )
+    assert ex.get("one") == initial
     with pytest.raises(ValueError, match="requires_completion"):
         ex.observe(initial, "running", candidate_manifest_sha256=proof)
     ex.observe(initial, "completed", step=8, trainer_id="trainer", candidate_manifest_sha256=proof)
@@ -402,7 +411,14 @@ def test_reordered_observations_keep_measured_steps_checkpoint_and_usage(tmp_pat
     paused = exchange.get("one")
     resuming = exchange.control("one", "resume", paused["revision"], "resume")
     assert exchange.observe(resuming, "running", step=6, seconds=18)
-    assert exchange.get("one")["checkpoint_step"] == 5
+    running = exchange.get("one")
+    assert running["checkpoint_step"] == 5
+    stopping = exchange.control("one", "stop", running["revision"], "stop")
+    assert exchange.observe(stopping, "stopped", step=6, seconds=18)
+    stopped = exchange.get("one")
+    assert not exchange.observe(stopped, "running", step=7, seconds=19)
+    assert exchange.get("one") == stopped
+    assert exchange.observe(stopped, "stopped", step=6, seconds=18)
 
 
 def test_concurrent_receipts_cannot_move_same_generation_backwards(tmp_path):

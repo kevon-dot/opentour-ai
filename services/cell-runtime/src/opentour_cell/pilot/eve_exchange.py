@@ -232,9 +232,7 @@ class Exchange:
         """Acknowledge current trainer state and monotone measurements in one transaction."""
         if state == "completed":
             if (
-                step != row["total_steps"]
-                or not trainer_id
-                or (row["trainer_id"] is not None and trainer_id != row["trainer_id"])
+                not trainer_id
                 or not isinstance(candidate_manifest_sha256, str)
                 or not re.fullmatch(r"[a-f0-9]{64}", candidate_manifest_sha256)
             ):
@@ -257,6 +255,10 @@ class Exchange:
                 current[field] != row.get(field) for field in ("run_ref", "spec_digest", "version")
             ):
                 return False
+            if current["state"] in TERMINAL - {"held", state}:
+                return False
+            if state == "completed" and step != current["total_steps"]:
+                raise ValueError("eve_candidate_receipt_required")
             if trainer_id is not None and current["trainer_id"] not in {None, trainer_id}:
                 return False
             if current["candidate_manifest_sha256"] not in {None, candidate_manifest_sha256}:
