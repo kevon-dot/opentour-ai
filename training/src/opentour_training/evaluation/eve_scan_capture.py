@@ -10,7 +10,8 @@ from __future__ import annotations
 import hashlib
 import importlib
 import json
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from typing import Any
 
 from opentour_training.evaluation import eve_benchmark as eb
@@ -23,19 +24,15 @@ def _need(condition: object, code: str) -> None:
         raise eb.BenchmarkError(code)
 
 
-def _watch(
-    service: Any, actor: str, intake_revision: str, store: Any, intake: Any
-) -> dict[str, Any]:
+@contextmanager
+def current_capture_binding(
+    service: Any, actor: str, intake_revision: str
+) -> Iterator[tuple[dict[str, Any], Any]]:
+    """Hold current custody, mandate and watcher while committing a private projection."""
+    lr = importlib.import_module("opentour_cell.pilot.learning_runs")
+    intake = importlib.import_module("opentour_cell.pilot.source_intake")
+    store = lr.LocalLearningRunGrant(service.directory / "eve-learning-selection.json").store
     with service.current(actor, write=False) as current:
-        with service.db() as db:
-            row = dict(service.row(db, current))
-        _need(
-            row["state"] == "watching"
-            and row["source"]
-            and not row["problem"]
-            and row["source_scope"] == current["discovery_revision"],
-            "current_scan_required",
-        )
         _, grant = intake._verified_marker(store, intake_revision)
         _need(
             grant["organization"] == current["tenant"]
@@ -45,31 +42,44 @@ def _watch(
             "scan_intake_scope_mismatch",
         )
         ledger, source = intake._delegated_run(store, grant)
-        with ledger.guard_evaluation_source(
-            current["mandate_id"], source["run_id"], actor=source["delegate"]
-        ) as admitted:
+        with (
+            ledger.guard_evaluation_source(
+                current["mandate_id"], source["run_id"], actor=source["delegate"]
+            ) as admitted,
+            service.db() as db,
+        ):
+            row = service.row(db, current)
+            _need(
+                row["state"] == "watching"
+                and row["source"]
+                and not row["problem"]
+                and row["source_scope"] == current["discovery_revision"],
+                "current_scan_required",
+            )
             _need(
                 admitted["source_revision"] == row["source"]
                 and {"question", "evidence", "passage_id"} <= set(grant["permitted_features"]),
                 "scan_intake_scope_mismatch",
             )
-            return {
-                "source_revision": row["source"],
-                "generation": row["generation"],
-                "authority_revision": current["authority_revision"],
-                "intake_revision": intake_revision,
-            }
+            yield (
+                {
+                    "source_revision": row["source"],
+                    "generation": row["generation"],
+                    "authority_revision": current["authority_revision"],
+                    "intake_revision": intake_revision,
+                },
+                store,
+            )
 
 
 def _admitted_cases(
     service: Any, actor: str, intake_revision: str
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    # Only the source custodian requires the installed control runtime.
-    lr = importlib.import_module("opentour_cell.pilot.learning_runs")
     intake = importlib.import_module("opentour_cell.pilot.source_intake")
-    store = lr.LocalLearningRunGrant(service.directory / "eve-learning-selection.json").store
-    before = _watch(service, actor, intake_revision, store, intake)
-    rows = intake.development_rows(store, intake_revision)
+    with current_capture_binding(service, actor, intake_revision) as (before, store):
+        frozen_revision = before["intake_revision"]
+    # Native development_rows manages its own custody transaction.
+    rows = intake.development_rows(store, frozen_revision)
     cases = [
         {
             "case_id": row["case_id"],
@@ -81,9 +91,9 @@ def _admitted_cases(
         }
         for row in rows
     ]
-    after = _watch(service, actor, intake_revision, store, intake)
-    _need(before == after, "scan_changed_during_projection")
-    return after, cases
+    with current_capture_binding(service, actor, intake_revision) as (after, _):
+        _need(before == after, "scan_changed_during_projection")
+        return after, cases
 
 
 def _prepare(
