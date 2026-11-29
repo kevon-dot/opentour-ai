@@ -94,7 +94,15 @@ from opentour_cell.pilot.eve_task import (
     fit_record,
     intent_digest,
     parse_registration,
-    render_context,
+)
+from opentour_cell.pilot.eve_task import (
+    host_fit_json as _host_json,
+)
+from opentour_cell.pilot.eve_task import (
+    host_fit_messages as _host_messages,
+)
+from opentour_cell.pilot.eve_task import (
+    host_fit_ref as _host_ref,
 )
 
 CONFIG = "opentour.pilot.eve-worker-config.v1"
@@ -524,24 +532,6 @@ def _plan(run: _Run) -> FitPlan:
         idempotency_key=fit["idempotency_key"],
         bound=_bound(fit["bound"]),
     )
-
-
-def _host_json(value: object) -> bytes:
-    # Match the installed trainer's prompt fingerprint even for non-ASCII evidence.
-    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
-
-
-def _host_messages(case: EveCase) -> list[dict[str, str]]:
-    return [
-        dict(role="system", content="Answer using only the supplied evidence."),
-        dict(role="user", content=f"Evidence: {render_context(case)}\nQuestion: {case.question}"),
-    ]
-
-
-def _host_ref(kind: str, identifier: str) -> str:
-    if not identifier.strip():
-        raise EveRefusal("missing_case_family_or_answer")
-    return hashlib.sha256(canonical([kind, identifier])).hexdigest()
 
 
 def _host_payloads(run: _Run) -> tuple[bytes, bytes]:

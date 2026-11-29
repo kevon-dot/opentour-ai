@@ -286,6 +286,17 @@ class Settings:
     def binding(self) -> str:
         return _json([self.organization, self.team, self.app, self.channel, str(self.directory)])
 
+    @staticmethod
+    def check_training_delivery(requested: bool) -> None:
+        if not requested:
+            return
+        from opentour_cell.pilot import signed_records
+
+        if signed_records.APPROVED_ROOT_PIN_SHA256 is not None:
+            root, _ = signed_records._load_root_pin()
+            if root.registry_id == "public-eve-rehearsal-training-issuers":
+                raise Refused("training_only_delivery_configured")
+
     @classmethod
     def load(cls, path: Path) -> Settings:
         _check(path.is_absolute())
@@ -393,6 +404,16 @@ class Settings:
         _check(
             isinstance(destination, str)
             and (destination == "" or re.fullmatch("[0-9a-f]{64}", destination))
+        )
+        cls.check_training_delivery(
+            bool(
+                explicit_recipient
+                or doc.get("approval_requests")
+                or doc.get("zapier")
+                or doc.get("zapier_disposition")
+                or destination
+                or os.environ.get("OPENTOUR_ZAPIER_HOOK_URL")
+            )
         )
         return cls(
             doc["organization"],
@@ -6689,6 +6710,9 @@ def main(argv: list[str] | None = None) -> int:
             return Settings.load(args.config)
 
         cfg = config()
+        cfg.check_training_delivery(
+            args.auto_flush_zapier or args.flush_zapier or args.confirm_zapier is not None
+        )
         _check(args.unresolved_receipts or (args.limit is None and args.cursor is None))
         _check(bool(args.confirm_zapier) == bool(args.downstream_ref))
         if args.receipt is not None or args.unresolved_receipts:

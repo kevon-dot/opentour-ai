@@ -16,7 +16,7 @@ from typing import Any
 from opentour_cell.pilot import fit_dispatch as fd
 from opentour_cell.pilot import learning_runs as lr
 from opentour_cell.pilot.eve_exchange import Exchange, digest, run_ref
-from opentour_cell.pilot.learning_mandate import LearningMandates
+from opentour_cell.pilot.learning_mandate import PUBLIC_EVE_MANDATE, LearningMandates
 from opentour_cell.pilot.mandate_fit_ledger import MandateFitLedger
 from opentour_cell.pilot.operating_point import digest as plan_digest
 from opentour_cell.pilot.repair_bundle import _read
@@ -27,6 +27,7 @@ SELECTION_FILE = "eve-learning-selection.json"
 REGISTRY_FILE = "pilot-issuer-registry.json"
 EVE = "b4965c4acbb27299078e4f97171530644fcc839f"
 EVE_TASK = "eve.question-evidence.v1"
+PUBLIC_EVE_ENGAGEMENT = "public-eve-rehearsal"
 REF_FIELDS = {
     "tenant",
     "engagement_id",
@@ -182,6 +183,40 @@ def _check_record(grant: Grant, execution_id: str, record: fd.Json) -> None:
         raise ValueError("eve_fit_reservation_changed")
 
 
+def check_public_training_intake(
+    directory: Path, organization: str, mandate_id: str, revision: object, *, deadline: int
+) -> fd.Json:
+    """Read explicit training consent for the dedicated public EVE rehearsal."""
+    from opentour_cell.pilot import source_intake
+
+    if mandate_id != PUBLIC_EVE_MANDATE:
+        raise ValueError("eve_public_mandate_required")
+    if not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{64}", revision):
+        raise ValueError("eve_authenticated_public_intake_required")
+    # The verified paired EVE residual, checked by reserve, supplies recurrence on this route.
+    current = source_intake.check_current_intake(
+        directory, organization, PUBLIC_EVE_ENGAGEMENT, revision
+    )
+    expiry = current["training_expires_at"]
+    source_intake.require(
+        current["training_authorized"] is True and type(expiry) is int and time.time() < expiry,
+        "source_training_not_authorized",
+    )
+    source_intake.require(deadline <= expiry, "eve_fit_outside_source_consent_window")
+    return current
+
+
+def _require_public_intake(directory: Path, spec: fd.Json, revision: object) -> None:
+    """Check the exact committed public intake before admission or an active permit."""
+    if spec["engagement_id"] != PUBLIC_EVE_ENGAGEMENT:
+        return
+    current = check_public_training_intake(
+        directory, spec["tenant"], spec["mandate_id"], revision, deadline=spec["deadline"]
+    )
+    if current["workflow"] != spec["workflow"] or current["dataset_id"] != spec["dataset"]:
+        raise ValueError("eve_authenticated_public_intake_changed")
+
+
 class EveAuthority:
     def __init__(self, directory: Path, organization: str, workspace: str, channel: str) -> None:
         self.directory = directory
@@ -195,7 +230,7 @@ class EveAuthority:
         return _signed_grant(self.directory, read_only=read_only)
 
     def _reservation(
-        self, grant: Grant, *, read_only: bool = False
+        self, grant: Grant, *, read_only: bool = False, require_current_intake: bool = False
     ) -> tuple[MandateFitLedger, fd.LedgerEntry]:
         """Bind the Slack request to the dispatcher's existing priced reservation."""
         spec = grant.spec
@@ -206,6 +241,8 @@ class EveAuthority:
             raise ValueError("eve_fit_reservation_required")
         _check_record(grant, entry.execution_id, entry.record)
         execution = entry.execution
+        if execution.stage == fd.Stage.RESERVED or require_current_intake:
+            _require_public_intake(self.directory, spec, entry.record.get("eve_intake_revision"))
         if (
             (not read_only and execution.charged_minor_units != grant.max_cents)
             or (not read_only and execution.cancel_requested)
@@ -233,14 +270,16 @@ class EveAuthority:
 
     def proposed_run(self, grant: Grant) -> str | None:
         """Project a current scanner-bound reservation without claiming it."""
+        if grant.spec["engagement_id"] == PUBLIC_EVE_ENGAGEMENT:
+            self._reservation(grant, read_only=True, require_current_intake=True)
         if "scan_generation" not in grant.spec:
             return None
         self._check_scan(grant, claim=False)
         return run_ref(grant.reservation_ref, grant.spec)
 
-    def claim(self, grant: Grant) -> None:
+    def claim(self, grant: Grant, *, pending_admission: bool = True) -> None:
         """Claim one already charged execution after the Slack HMAC has been verified."""
-        ledger, entry = self._reservation(grant)
+        ledger, entry = self._reservation(grant, require_current_intake=pending_admission)
         self._check_scan(grant, claim=True)
         if entry.execution.stage == fd.Stage.RESERVED:
             job = run_ref(grant.reservation_ref, grant.spec)
@@ -260,30 +299,39 @@ class EveAuthority:
             )
 
     def acknowledge(self, grant: Grant, job: dict[str, Any], *, finished: bool) -> None:
-        ledger, entry = self._reservation(grant, read_only=True)
+        # Active acknowledgement precedes permit renewal. Terminal accounting records prior use.
+        ledger, entry = self._reservation(
+            grant, read_only=True, require_current_intake=not finished
+        )
         ex = entry.execution
         if ex.job_ref != job["run_ref"]:
             raise ValueError("eve_fit_reservation_changed")
-        if finished:
-            if ex.stage in {fd.Stage.HELD, fd.Stage.SETTLED}:
-                return
-            # A terminal optimizer receipt does not measure provider charges. Preserve the
-            # full charge until the authorized reconciler supplies the provider's bill.
-            next_state = replace(
+        if ex.stage == fd.Stage.SUBMITTING and job["trainer_id"]:
+            # A terminal receipt may carry the first observation of the exact trainer.
+            entry = ledger.transition(
+                entry.execution_id,
+                version=ex.version,
+                execution=replace(ex, stage=fd.Stage.RUNNING, evidence_ref=job["run_ref"]),
+                event="eve_trainer_acknowledged",
+            )
+            ex = entry.execution
+        if not finished or ex.stage in {fd.Stage.HELD, fd.Stage.SETTLED}:
+            return
+        # A terminal optimizer receipt does not measure provider charges. Preserve the
+        # full charge until the authorized reconciler supplies the provider's bill.
+        ledger.transition(
+            entry.execution_id,
+            version=ex.version,
+            execution=replace(
                 ex,
                 stage=fd.Stage.HELD,
                 hold_reason="usage_unverifiable",
                 lease_until=0,
                 lease_owner="",
                 evidence_ref=job["run_ref"],
-            )
-            event = "eve_trainer_finished_awaiting_usage"
-        else:
-            if ex.stage != fd.Stage.SUBMITTING or not job["trainer_id"]:
-                return
-            next_state = replace(ex, stage=fd.Stage.RUNNING, evidence_ref=job["run_ref"])
-            event = "eve_trainer_acknowledged"
-        ledger.transition(entry.execution_id, version=ex.version, execution=next_state, event=event)
+            ),
+            event="eve_trainer_finished_awaiting_usage",
+        )
 
     @contextmanager
     def _current_plan(
@@ -358,6 +406,8 @@ class EveAuthority:
 class _EveReservationDispatcher(fd.FitDispatcher):
     """Validate the signed EVE price before preflight and again inside the native charge."""
 
+    public_intake_revision: str | None = None
+
     def _authorize(self, record: fd.Json) -> str:
         try:
             from opentour_cell.pilot.signed_records import PilotRecordRefused
@@ -376,6 +426,7 @@ class _EveReservationDispatcher(fd.FitDispatcher):
             ):
                 raise ValueError("eve_source_bound_reservation_required")
             _check_record(grant, record["execution_id"], record)
+            _require_public_intake(native.directory, spec, record.get("eve_intake_revision"))
             current = EveAuthority(
                 native.directory, native.organization, spec["workspace"], spec["channel"]
             )
@@ -404,6 +455,8 @@ class _EveReservationDispatcher(fd.FitDispatcher):
         self, request: fd.DispatchRequest, expected_id: str | None
     ) -> tuple[fd.Json, fd._Authority]:
         record, standing = super()._admission_record(request, expected_id)
+        if request.engagement == PUBLIC_EVE_ENGAGEMENT:
+            record["eve_intake_revision"] = self.public_intake_revision
         # Image, protected split and absolute deadline are signed but not fields of the
         # dispatch intent. Preserve their original commitment in the native reservation.
         record["eve_proposal_digest"] = self._authorize(record)
@@ -451,7 +504,10 @@ class _EveReservationDispatcher(fd.FitDispatcher):
 
 
 def reservation_dispatcher(
-    dispatcher: fd.FitDispatcher, request: fd.DispatchRequest
+    dispatcher: fd.FitDispatcher,
+    request: fd.DispatchRequest,
+    *,
+    public_intake_revision: str | None = None,
 ) -> fd.FitDispatcher:
     """Choose the checked reserve-only port for the EVE task or its pinned base model."""
     if request.binding.immutable_revision != EVE and request.binding.task != EVE_TASK:
@@ -464,7 +520,7 @@ def reservation_dispatcher(
         or dispatcher.mandates.scope != ledger.mandates.scope
     ):
         raise lr.LedgerHold("fit_intent_requires_reconciliation")
-    return _EveReservationDispatcher(
+    checked = _EveReservationDispatcher(
         ledger=ledger,
         mandates=dispatcher.mandates,
         preflight=dispatcher.preflight,
@@ -475,6 +531,8 @@ def reservation_dispatcher(
         clock=dispatcher.clock,
         lease_seconds=dispatcher.lease_seconds,
     )
+    checked.public_intake_revision = public_intake_revision
+    return checked
 
 
 def scope_from(spec: dict[str, Any]) -> LearningScope:

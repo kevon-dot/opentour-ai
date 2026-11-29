@@ -11,15 +11,16 @@ import sqlite3
 import stat
 import time
 from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
+from datetime import datetime
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 from opentour_cell.pilot import open_weight
 from opentour_cell.pilot.operating_point import canonical, digest
 from opentour_cell.pilot.simple_repair import RepairError, identifier, validate_features
 from opentour_cell.pilot.text_classifier import TrainingError
-from opentour_cell.pilot.training import LocalTrainingStore
+from opentour_cell.pilot.training import PUBLIC_EVE_ENGAGEMENT, LocalTrainingStore
 
 Json = dict[str, Any]
 KIND = "standing_customer_mandate"
@@ -27,6 +28,14 @@ MODEL_AUTH = "opentour.pilot.open-weight-permission.v1"
 AUTHORITY = "opentour.pilot.standing-learning-mandate.v1"
 SOURCE = "opentour.pilot.delegated-source.v1"
 CLASS = "opentour.pilot.delegated-class.v1"
+PUBLIC_EVE_REGISTRY = "public-eve-rehearsal-training-issuers"
+PUBLIC_EVE_MANDATE = "public-eve-training-once"
+PUBLIC_EVE_KIND = "eve_public_training_standing_mandate"
+PUBLIC_EVE_PROFILE = "eve-24b-qlora"
+PUBLIC_EVE_REVISION = "b4965c4acbb27299078e4f97171530644fcc839f"
+PUBLIC_EVE_STANDING_FILE = "eve-standing-mandate.json"
+_PUBLIC_EVE_TRUST_KEY = "public_eve_paid_enrollment"
+_PUBLIC_EVE_WITHDRAWAL_KEY = "public_eve_paid_withdrawal"
 TEXT_KEYS = {
     "mandate_id",
     "owner_id",
@@ -121,7 +130,7 @@ def _attest(purpose: str, *args: object) -> str:
     return "att-" + digest([AUTHORITY, purpose, *args])
 
 
-def _normalized(value: Mapping[str, Any]) -> Json:
+def _normalized(value: Mapping[str, Any], *, public_eve: bool = False) -> Json:
     require(
         isinstance(value, Mapping) and SPEC_KEYS <= value.keys() <= SPEC_KEYS | {"model_fields"},
         "invalid_mandate_specification",
@@ -176,21 +185,41 @@ def _normalized(value: Mapping[str, Any]) -> Json:
     for key in CAPS:
         require(_count(spec[key], 0, 10_000_000), "invalid_mandate_budget")
     require(
-        spec["max_cost_cents"] == 0
-        and spec["max_runs"] >= 1
+        spec["max_runs"] >= 1
         and 1 <= spec["max_rows_per_run"] <= min(5000, spec["max_total_rows"])
-        and spec["max_fits"] <= spec["max_runs"]
-        and spec["max_seconds_per_fit"] <= min(300, spec["max_total_seconds"]),
+        and spec["max_fits"] <= spec["max_runs"],
         "invalid_mandate_budget",
     )
-    if "train" in spec["uses"]:
+    if public_eve:
+        require(
+            spec["mandate_id"] == PUBLIC_EVE_MANDATE
+            and spec["mode"] == "autonomous"
+            and spec["profile"] == PUBLIC_EVE_PROFILE
+            and set(spec["uses"]) == {"inspect", "evaluate", "train"}
+            and spec["reviewer"] == spec["owner_id"]
+            and spec["delegate"] != spec["trainer"],
+            "invalid_public_eve_mandate_scope",
+        )
+        require(
+            spec["max_fits"] == 1
+            and 1 <= spec["max_cost_cents"] <= 1000
+            and 1 <= spec["max_seconds_per_fit"] <= spec["max_total_seconds"] <= 14400,
+            "invalid_public_eve_mandate_budget",
+        )
+    else:
+        require(
+            spec["max_cost_cents"] == 0
+            and spec["max_seconds_per_fit"] <= min(300, spec["max_total_seconds"]),
+            "invalid_mandate_budget",
+        )
+    if not public_eve and "train" in spec["uses"]:
         require(
             spec["profile"] == open_weight.PROFILE
             and spec["max_fits"] > 0
             and spec["max_seconds_per_fit"] > 0,
             "unsupported_standing_model_profile",
         )
-    else:
+    elif not public_eve:
         require(
             spec["profile"] is None
             and not any(spec[k] for k in ("max_fits", "max_total_seconds", "max_seconds_per_fit")),
@@ -198,6 +227,122 @@ def _normalized(value: Mapping[str, Any]) -> Json:
         )
     require(_count(spec["expires_at"], 1, 2**53 - 1), "mandate_expiry_required")
     return spec
+
+
+def _public_eve_policy(directory: Path, organization: str, engagement: str) -> tuple[Json, str]:
+    from opentour_cell.pilot.repair_bundle import _read
+    from opentour_cell.pilot.signed_records import (
+        MAX_CONFIG_BYTES,
+        OPERATOR_CUSTODIAN,
+        SPEND_MANDATE_PURPOSE,
+        PilotRecordRefused,
+        PilotVerifier,
+    )
+
+    require(engagement == PUBLIC_EVE_ENGAGEMENT, "public_eve_engagement_required")
+    try:
+        registry = _read(directory / "pilot-issuer-registry.json", MAX_CONFIG_BYTES)
+        registry_payload = json.loads(registry)["payload"]
+        issuers = registry_payload["keys"]
+        require(
+            registry_payload["registry_id"] == PUBLIC_EVE_REGISTRY
+            and isinstance(issuers, list)
+            and len(issuers) == 1
+            and issuers[0]["role"] == OPERATOR_CUSTODIAN
+            and not registry_payload.get("former_custodian_keys"),
+            "public_eve_training_registry_required",
+        )
+        verifier = PilotVerifier(registry)
+        signed = _read(directory / PUBLIC_EVE_STANDING_FILE, MAX_CONFIG_BYTES)
+        payload = verifier.verify(signed, SPEND_MANDATE_PURPOSE)
+        registry_start = datetime.fromisoformat(registry_payload["issued_at"]).timestamp()
+        registry_end = datetime.fromisoformat(registry_payload["not_after"]).timestamp()
+    except MandateError:
+        raise
+    except (OSError, ValueError, TypeError, KeyError, PilotRecordRefused) as exc:
+        raise MandateError("public_eve_standing_authority_unavailable") from exc
+    require(
+        payload.keys()
+        == {
+            "profile_version",
+            "kind",
+            "tenant",
+            "engagement_id",
+            "issued_at",
+            "not_after",
+            "currency",
+            "model_route",
+            "model_revision",
+            "mandate",
+        }
+        and payload["profile_version"] == "1.0"
+        and payload["kind"] == PUBLIC_EVE_KIND
+        and payload["tenant"] == organization
+        and payload["engagement_id"] == engagement
+        and payload["currency"] == "USD"
+        and payload["model_route"] == "local_open_weight"
+        and payload["model_revision"] == PUBLIC_EVE_REVISION,
+        "public_eve_standing_scope_mismatch",
+    )
+    assert isinstance(payload["issued_at"], str) and isinstance(payload["not_after"], str)
+    start = datetime.fromisoformat(payload["issued_at"]).timestamp()
+    end = datetime.fromisoformat(payload["not_after"]).timestamp()
+    mandate = payload["mandate"]
+    require(isinstance(mandate, Mapping), "invalid_mandate_specification")
+    assert isinstance(mandate, Mapping)
+    spec = _normalized(mandate, public_eve=True)
+    now = time.time()
+    require(
+        registry_start <= start <= now < spec["expires_at"] <= end <= registry_end
+        and 0 < registry_end - registry_start <= 7 * 24 * 60 * 60,
+        "public_eve_standing_window_invalid",
+    )
+    return spec, digest(payload)
+
+
+def _public_eve_revision(scope: str, data: Json, proof: str) -> str:
+    return digest([AUTHORITY, scope, data, proof])
+
+
+def _public_eve_installation(
+    directory: Path,
+    scope: str,
+    revision: str,
+    operation: Literal["preflight", "pin", "require"],
+) -> None:
+    from opentour_cell.pilot.signed_records import (
+        MonotonicRecord,
+        PilotRecordRefused,
+        TrustStateStore,
+    )
+
+    try:
+        state = TrustStateStore()
+        current = state.read(_PUBLIC_EVE_TRUST_KEY)
+        if operation == "preflight" and current is None:
+            return
+        files = {}
+        for filename in ("training.sqlite3", "learning-mandates.sqlite3"):
+            entry = (directory / filename).lstat()
+            require(
+                stat.S_ISREG(entry.st_mode)
+                and entry.st_uid == os.getuid()
+                and entry.st_nlink == 1
+                and not entry.st_mode & 0o077,
+                "public_eve_installation_changed",
+            )
+            files[filename] = f"{entry.st_dev}:{entry.st_ino}"
+        installed = MonotonicRecord(
+            _PUBLIC_EVE_TRUST_KEY, 1, {"scope": scope, "revision": revision, "files": files}
+        )
+        if operation == "pin":
+            # The generic monotonic store refuses a different value for this immutable epoch.
+            with state.locked():
+                state.advance(installed, lambda _current, _proposed: None)
+        else:
+            require(current == installed, "public_eve_installation_changed")
+    except (OSError, PilotRecordRefused) as exc:
+        raise MandateError("public_eve_installation_unavailable") from exc
 
 
 class LearningMandates:
@@ -307,11 +452,79 @@ class LearningMandates:
         require(row is not None, "standing_mandate_unavailable")
         return row, json.loads(row["spec"])
 
+    def _is_public_eve(self, spec: Json) -> bool:
+        return (
+            spec.get("profile") == PUBLIC_EVE_PROFILE
+            or spec.get("max_cost_cents", 0) != 0
+            or (
+                self.engagement == PUBLIC_EVE_ENGAGEMENT
+                and spec.get("mandate_id") == PUBLIC_EVE_MANDATE
+            )
+        )
+
+    def _check_public_eve(self, row: sqlite3.Row, spec: Json) -> None:
+        if not self._is_public_eve(spec):
+            return
+        current, proof = _public_eve_policy(self.directory, self.organization, self.engagement)
+        require(
+            current == spec and row["revision"] == _public_eve_revision(self.scope, current, proof),
+            "public_eve_standing_authority_changed",
+        )
+        _public_eve_installation(self.directory, self.scope, row["revision"], "require")
+
+    def _public_eve_withdrawal(self, revision: str, *, at: int | None = None) -> int | None:
+        from opentour_cell.pilot.signed_records import (
+            MonotonicRecord,
+            PilotRecordRefused,
+            TrustStateStore,
+        )
+
+        try:
+            state = TrustStateStore()
+            expected = {"scope": self.scope, "revision": revision}
+            with state.locked() if at is not None else nullcontext():
+                saved = state.read(_PUBLIC_EVE_WITHDRAWAL_KEY)
+                if saved is None:
+                    if at is not None:
+                        record = MonotonicRecord(
+                            _PUBLIC_EVE_WITHDRAWAL_KEY, 1, {**expected, "withdrawn_at": at}
+                        )
+                        state.advance(record, lambda _current, _proposed: None)
+                    return at
+                when = saved.value.get("withdrawn_at")
+                require(
+                    saved.sequence == 1
+                    and type(when) is int
+                    and when > 0
+                    and saved.value == {**expected, "withdrawn_at": when},
+                    "public_eve_withdrawal_state_unavailable",
+                )
+                assert isinstance(when, int)
+                return when
+        except PilotRecordRefused as exc:
+            raise MandateError("public_eve_withdrawal_state_unavailable") from exc
+
+    def _withdrawn(self, row: sqlite3.Row, spec: Json) -> bool:
+        return row["withdrawn"] is not None or (
+            self._is_public_eve(spec) and self._public_eve_withdrawal(row["revision"]) is not None
+        )
+
+    def _check_public_eve_budget(self, db: sqlite3.Connection, spec: Json) -> None:
+        if self._is_public_eve(spec):
+            from opentour_cell.pilot.fit_dispatch import DispatchError
+            from opentour_cell.pilot.mandate_fit_ledger import require_current_public_eve_budget
+
+            try:
+                require_current_public_eve_budget(db, self.scope)
+            except DispatchError as exc:
+                raise MandateError(exc.reason) from exc
+
     def _active(self, row: sqlite3.Row, spec: Json, actor: str) -> None:
         require(actor == spec["delegate"], "standing_delegate_mismatch")
         require(spec["mode"] == "autonomous", "manual_learning_only")
-        require(row["withdrawn"] is None, "standing_mandate_withdrawn")
+        require(not self._withdrawn(row, spec), "standing_mandate_withdrawn")
         require(time.time() < spec["expires_at"], "standing_mandate_expired")
+        self._check_public_eve(row, spec)
 
     def _receipt(self, row: sqlite3.Row, spec: Json) -> Json:
         return {
@@ -329,9 +542,14 @@ class LearningMandates:
 
     def _enroll(self, db: sqlite3.Connection, spec: Mapping[str, Any], actor: str) -> Json:
         data = _normalized(spec)
+        require(not self._is_public_eve(data), "public_eve_signed_enrolment_required")
+        return self._insert_mandate(db, data, actor, digest([AUTHORITY, self.scope, data]))
+
+    def _insert_mandate(
+        self, db: sqlite3.Connection, data: Json, actor: str, revision: str
+    ) -> Json:
         require(data["expires_at"] > time.time(), "standing_mandate_expired")
         require(self._owner(db) == actor == data["owner_id"], "registered_owner_approval_required")
-        revision = digest([AUTHORITY, self.scope, data])
         db.execute(
             "INSERT OR IGNORE INTO mandates VALUES (?,?,?,?,NULL)",
             (self.scope, data["mandate_id"], revision, canonical(data)),
@@ -345,6 +563,18 @@ class LearningMandates:
         with self._authorized_db() as db:
             return self._enroll(db, spec, actor)
 
+    def enroll_public_eve(self, *, actor: str) -> Json:
+        """Enroll the one paid rehearsal from the installed, co-signed standing policy."""
+        with self._authorized_db() as db:
+            data, proof = _public_eve_policy(self.directory, self.organization, self.engagement)
+            revision = _public_eve_revision(self.scope, data, proof)
+            require(self._public_eve_withdrawal(revision) is None, "standing_mandate_withdrawn")
+            self._check_public_eve_budget(db, data)
+            receipt = self._insert_mandate(db, data, actor, revision)
+            require(receipt["scope"] == data, "public_eve_standing_authority_changed")
+            _public_eve_installation(self.directory, self.scope, revision, "pin")
+            return receipt
+
     def reauthorize(self, previous: str, spec: Mapping[str, Any], *, actor: str) -> Json:
         """Record fresh owner authority without clearing previous use or resurrecting old runs."""
         with self._authorized_db() as db:
@@ -355,6 +585,7 @@ class LearningMandates:
     ) -> Json:
         prior, old = self._mandate(db, previous)
         require(actor == self._owner(db) == old["owner_id"], "registered_owner_approval_required")
+        require(not self._is_public_eve(old), "public_eve_renewal_unavailable")
         require(
             prior["withdrawn"] is not None or time.time() >= old["expires_at"],
             "prior_mandate_still_active",
@@ -437,6 +668,11 @@ class LearningMandates:
                 actor is None or actor in {spec["owner_id"], spec["delegate"]},
                 "mandate_scope_mismatch",
             )
+            expired = time.time() >= spec["expires_at"]
+            withdrawn = self._withdrawn(row, spec)
+            if not withdrawn and not expired:
+                self._check_public_eve(row, spec)
+                self._check_public_eve_budget(db, spec)
             runs = db.execute(
                 "SELECT count(*),coalesce(sum(rows),0) FROM runs WHERE scope=? AND mandate=?",
                 (self.scope, mandate_id),
@@ -456,8 +692,8 @@ class LearningMandates:
                 ).fetchone()
             return {
                 **self._receipt(row, spec),
-                "withdrawn": row["withdrawn"] is not None,
-                "expired": time.time() >= spec["expires_at"],
+                "withdrawn": withdrawn,
+                "expired": expired,
                 "runs": runs[0],
                 "rows": runs[1],
                 "reserved_fits": fits[0] + dispatched[0],
@@ -607,6 +843,7 @@ class LearningMandates:
         with self._authorized_db(write=False) as db:
             row, spec = self._mandate(db, mandate_id)
             self._active(row, spec, actor)
+            self._check_public_eve_budget(db, spec)
             require("train" in spec["uses"], "model_outside_prospective_scope")
             run = self._run_row(db, run_id)
             require(run["mandate"] == mandate_id, "delegated_run_unavailable")
@@ -730,6 +967,7 @@ class LearningMandates:
         with self._authorized_db() as db:
             row, spec = self._mandate(db, mandate_id)
             self._active(row, spec, actor)
+            require(not self._is_public_eve(spec), "public_eve_dispatch_reservation_required")
             run = self._run_row(db, req["run_id"])
             require(
                 run["mandate"] == mandate_id and "train" in spec["uses"],
@@ -997,9 +1235,15 @@ class LearningMandates:
             require(
                 self._owner(db) == actor == spec["owner_id"], "registered_owner_approval_required"
             )
+            at = int(time.time())
+            if self._is_public_eve(spec):
+                _public_eve_installation(self.directory, self.scope, row["revision"], "require")
+                pinned = self._public_eve_withdrawal(row["revision"], at=at)
+                assert pinned is not None
+                at = pinned
             db.execute(
                 "UPDATE mandates SET withdrawn=coalesce(withdrawn,?) WHERE scope=? AND id=?",
-                (int(time.time()), self.scope, mandate_id),
+                (at, self.scope, mandate_id),
             )
             for res in db.execute(
                 "SELECT * FROM reservations WHERE scope=? AND mandate=? AND bundle IS NOT NULL",
@@ -1032,12 +1276,12 @@ def main(argv: list[str] | None = None) -> int:
     """Owner-local setup. The agent's MCP API cannot enroll its own prospective permission."""
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    for command in ("enroll", "status", "withdraw", "reauthorize"):
+    for command in ("enroll", "enroll-public-eve", "status", "withdraw", "reauthorize"):
         part = commands.add_parser(command)
         part.add_argument("--directory", type=Path, required=True)
         part.add_argument("--organization", required=True)
         part.add_argument("--engagement", required=True)
-        if command in ("enroll", "reauthorize", "withdraw"):
+        if command in ("enroll", "enroll-public-eve", "reauthorize", "withdraw"):
             part.add_argument("--owner", required=True)
         else:
             part.add_argument("--actor", required=True)
@@ -1049,11 +1293,22 @@ def main(argv: list[str] | None = None) -> int:
             part.add_argument("--supersedes", required=True)
     args = parser.parse_args(argv)
     try:
+        if args.command == "enroll-public-eve":
+            directory = args.directory.absolute()
+            spec, proof = _public_eve_policy(directory, args.organization, args.engagement)
+            require(spec["owner_id"] == args.owner, "registered_owner_approval_required")
+            scope = digest([args.organization, args.engagement])
+            _public_eve_installation(
+                directory, scope, _public_eve_revision(scope, spec, proof), "preflight"
+            )
+            LocalTrainingStore.for_public_eve_enrollment(
+                directory / "training.sqlite3", args.organization
+            )
         registry = LearningMandates(
             args.directory,
             args.organization,
             args.engagement,
-            owner=args.owner if args.command == "enroll" else None,
+            owner=args.owner if args.command in ("enroll", "enroll-public-eve") else None,
         )
         if args.command in ("enroll", "reauthorize"):
             metadata = args.spec.lstat()
@@ -1069,6 +1324,8 @@ def main(argv: list[str] | None = None) -> int:
                 receipt = registry.enroll(document, actor=args.owner)
             else:
                 receipt = registry.reauthorize(args.supersedes, document, actor=args.owner)
+        elif args.command == "enroll-public-eve":
+            receipt = registry.enroll_public_eve(actor=args.owner)
         elif args.command == "withdraw":
             receipt = registry.withdraw(args.mandate, actor=args.owner)
         else:

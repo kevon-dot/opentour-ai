@@ -14,6 +14,7 @@ import pytest
 from opentour_training.evaluation import eve_benchmark as eb
 from opentour_training.evaluation import eve_scan_capture as assess
 from opentour_training.training import eve_dev_capture as capture
+from opentour_training.training import eve_model_pin as pin
 from opentour_training.training import eve_sft as eve
 
 SOURCE = "a" * 64
@@ -30,6 +31,7 @@ def site(tmp_path, monkeypatch):
         "mandate_id": "mandate",
         "discovery_revision": "c" * 64,
         "authority_revision": "d" * 64,
+        "binding": "generated-watch-binding",
     }
     watch = dict(
         state="watching",
@@ -66,8 +68,8 @@ def site(tmp_path, monkeypatch):
     service = SimpleNamespace(
         directory=tmp_path,
         current=auth,
-        db=lambda: nullcontext("scan-db"),
-        row=lambda db, scope: watch,
+        read_db=lambda: nullcontext("scan-db"),
+        existing_row=lambda db, binding: watch,
     )
     store = object()
 
@@ -191,14 +193,13 @@ def inference(monkeypatch):
     )
     # Use generated pins and a simulated read-only mount; real file hashing and generation calls.
     monkeypatch.setattr(capture, "_read_only", lambda _: True)
-    monkeypatch.setattr(
-        eve, "BASE_SHA256", hashlib.sha256(_model_bytes("model.safetensors")).hexdigest()
-    )
-    monkeypatch.setattr(
-        eve,
-        "COMPANION_SHA256",
-        {name: hashlib.sha256(_model_bytes(name)).hexdigest() for name in eve.COMPANION_SHA256},
-    )
+    model_sha = hashlib.sha256(_model_bytes("model.safetensors")).hexdigest()
+    companion_hashes = {
+        name: hashlib.sha256(_model_bytes(name)).hexdigest() for name in pin.COMPANION_SHA256
+    }
+    for module in (eve, pin):
+        monkeypatch.setattr(module, "BASE_SHA256", model_sha)
+        monkeypatch.setattr(module, "COMPANION_SHA256", companion_hashes)
     monkeypatch.setattr(eve, "runtime", lambda: runtime)
     monkeypatch.setattr(eve, "load_model", lambda *_: (Model(), tokenizer))
     return calls

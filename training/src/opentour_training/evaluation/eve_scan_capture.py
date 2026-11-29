@@ -15,8 +15,8 @@ from contextlib import contextmanager
 from typing import Any
 
 from opentour_training.evaluation import eve_benchmark as eb
-from opentour_training.training import eve_dev_capture as capture
-from opentour_training.training import eve_sft as eve
+from opentour_training.evaluation import eve_capture_contract as capture
+from opentour_training.training import eve_model_pin as eve
 
 
 def _need(condition: object, code: str) -> None:
@@ -46,9 +46,9 @@ def current_capture_binding(
             ledger.guard_evaluation_source(
                 current["mandate_id"], source["run_id"], actor=source["delegate"]
             ) as admitted,
-            service.db() as db,
+            service.read_db() as db,
         ):
-            row = service.row(db, current)
+            row = service.existing_row(db, current["binding"])
             _need(
                 row["state"] == "watching"
                 and row["source"]

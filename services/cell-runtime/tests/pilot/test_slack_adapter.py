@@ -303,6 +303,46 @@ def test_config_requires_operator_owned_regular_file(tmp_path: Path) -> None:
     assert slack_adapter.main([str(h.path), "--check-config"]) == 1
 
 
+@pytest.mark.parametrize(
+    "setting",
+    ["recipient", "approval_requests", "zapier", "destination", "hook", "auto_flush", "flush"],
+)
+def test_training_registry_fences_delivery_at_slack_runtime(tmp_path, monkeypatch, setting):
+    from types import SimpleNamespace
+
+    from opentour_cell.pilot import signed_records
+
+    h = Harness(tmp_path)
+    for name in ("recipient", "zapier", "zapier_disposition", "zapier_destination_sha256"):
+        h.config.pop(name, None)
+    h.config["channel_aggregates"] = True
+    h.save()
+    monkeypatch.delenv("OPENTOUR_ZAPIER_HOOK_URL", raising=False)
+    monkeypatch.setattr(signed_records, "APPROVED_ROOT_PIN_SHA256", "a" * 64)
+    pin = SimpleNamespace(registry_id="public-eve-rehearsal-training-issuers")
+    monkeypatch.setattr(signed_records, "_load_root_pin", lambda: (pin, {}))
+    cfg = slack_adapter.Settings.load(h.path)
+    assert cfg.channel_aggregates and not cfg.explicit_recipient and not cfg.zapier
+    cli = {"auto_flush": "--auto-flush-zapier", "flush": "--flush-zapier"}
+    if setting in cli:
+        assert slack_adapter.main([str(h.path), cli[setting]]) != 0
+    else:
+        if setting == "recipient":
+            h.config[setting] = ACTOR
+        elif setting == "destination":
+            h.config["zapier_destination_sha256"] = "a" * 64
+        elif setting == "hook":
+            monkeypatch.setenv("OPENTOUR_ZAPIER_HOOK_URL", "configured")
+        else:
+            h.config[setting] = True
+        h.save()
+        with pytest.raises(slack_adapter.Refused, match="training_only_delivery_configured"):
+            slack_adapter.Settings.load(h.path)
+        pin.registry_id = "generated-standard-registry"
+        slack_adapter.Settings.load(h.path)
+    h.app.pool.shutdown()
+
+
 @pytest.mark.parametrize("explicit_self", [False, True], ids=["no-recipient", "local-reviewer"])
 def test_settings_load_without_external_recipient(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, explicit_self: bool

@@ -92,6 +92,33 @@ def test_setup_and_control_images_never_reference_the_gpu_project():
     )
 
 
+@pytest.mark.parametrize(
+    "module",
+    [
+        "training/eve_model_pin.py",
+        "training/eve_dev_capture.py",
+        "evaluation/__init__.py",
+        "evaluation/eve_capture_contract.py",
+    ],
+)
+def test_eve_trainer_image_includes_the_pinned_application_modules(module):
+    source = f"training/src/opentour_training/{module}"
+    dockerfile = ROOT / "infrastructure/images/eve-trainer.Dockerfile"
+    copies = [
+        shlex.split(line)
+        for line in dockerfile.read_text().splitlines()
+        if line.startswith("COPY ")
+    ]
+    destination = (
+        f"/opt/venv/lib/python3.12/site-packages/opentour_training/{module.split('/')[0]}/"
+    )
+    assert any(source in copy[1:-1] and copy[-1] == destination for copy in copies)
+    context = dockerfile.with_suffix(dockerfile.suffix + ".dockerignore").read_text()
+    assert f"!{source}" in context.splitlines()
+    workflow = (ROOT / ".github/workflows/eve-trainer-image.yml").read_text()
+    assert f"      - '{source}'" in workflow.splitlines()
+
+
 def test_gpu_lock_exists_with_hashes_for_every_artifact():
     lock = gpu_lock()
     assert lock["requires-python"] == "==3.12.16"
