@@ -1,0 +1,26 @@
+name: EVE remote exchange qualification
+
+on:
+  push:
+    branches: [codex/ope-565-exchange-qualification]
+    paths:
+      - 'tests/qualification/*eve*exchange*.py'
+      - '.github/workflows/eve-exchange-qualification.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  generated-linux-transport:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Exercise the single journal and isolated generated trainer
+        env:
+          PYTHONPATH: services/cell-runtime/src
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          /usr/bin/python3 -m unittest discover -v -s tests/qualification -p test_eve_remote_exchange.py
