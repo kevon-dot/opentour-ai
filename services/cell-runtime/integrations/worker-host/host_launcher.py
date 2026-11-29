@@ -266,6 +266,22 @@ def controller_probe(release: Path, *args: str) -> subprocess.CompletedProcess[b
     )
 
 
+def enrol_customer(
+    release: Path, meta: dict[str, Any], digests: dict[str, str], engagement: str, fingerprint: str
+) -> dict[str, Any]:
+    require(meta.get("platform_root_pin_bundled") is True, "approved_registry_root_required")
+    require(DATA.is_mount(), "private_worker_mount_required")
+    require(runtime_ready(digests) and venv_ready(release), "verified_worker_runtime_required")
+    result = controller_probe(release, "--pin-customer", engagement, fingerprint)
+    expected = {"anchor_revision": 1, "public_key_sha256": fingerprint}
+    require(
+        result.returncode == 0
+        and result.stdout.strip() == json.dumps(expected, sort_keys=True).encode(),
+        "customer_anchor_unconfirmed",
+    )
+    return expected
+
+
 def socket_unit(binding: Path) -> str | None:
     if not os.path.lexists(binding):
         return None
@@ -502,7 +518,21 @@ def uninstall(release: Path, files: dict[str, bytes]) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("version", "install", "doctor", "start", "uninstall"))
-    action = parser.parse_args().action
+    parser.add_argument("--engagement", help="engagement whose customer key the owner confirmed")
+    parser.add_argument(
+        "--confirmed-owner-key-sha256", help="owner-confirmed public-key fingerprint"
+    )
+    args = parser.parse_args()
+    action = args.action
+    enrol = args.engagement is not None or args.confirmed_owner_key_sha256 is not None
+    if enrol and (
+        action != "start"
+        or not args.engagement
+        or not args.engagement.strip()
+        or len(args.engagement) > 256
+        or not re.fullmatch(r"[0-9a-f]{64}", args.confirmed_owner_key_sha256 or "")
+    ):
+        parser.error("first enrolment requires start, an engagement and a SHA-256 fingerprint")
     try:
         rid, meta, files = package(Path(sys.argv[0]))
         release = RELEASES / rid
@@ -541,11 +571,16 @@ def main() -> int:
                 else:
                     stage(release, files)
                     if action == "start":
-                        report["holds"] = doctor(
-                            release,
-                            meta,
-                            json.loads(files[(HOST / "runtime-sha256.json").as_posix()]),
-                        )
+                        digests = json.loads(files[(HOST / "runtime-sha256.json").as_posix()])
+                        if enrol:
+                            report["customer_anchor"] = enrol_customer(
+                                release,
+                                meta,
+                                digests,
+                                args.engagement,
+                                args.confirmed_owner_key_sha256,
+                            )
+                        report["holds"] = doctor(release, meta, digests)
                         if not report["holds"]:
                             activate(release)
                             report["services"] = "active"
