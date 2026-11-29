@@ -56,6 +56,7 @@ from opentour_cell.pilot.training_data import (
 )
 
 PURPOSE = "local_text_classification"
+PUBLIC_EVE_ENGAGEMENT = "public-eve-rehearsal"
 LEASE_SECONDS = 30
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS owner (singleton INTEGER PRIMARY KEY CHECK (singleton=1),
@@ -379,6 +380,7 @@ class LocalTrainingStore:
         *,
         _check_closeout: bool = True,
         _expected_engagement: str | None = None,
+        _public_eve_enrollment: bool = False,
         existing_only: bool = False,
     ):
         self.path = Path(path)
@@ -387,6 +389,8 @@ class LocalTrainingStore:
         expected = (
             _custody_hold(self.path, self.organization) if _check_closeout else _expected_engagement
         )
+        if _public_eve_enrollment and expected is not None:
+            raise TrainingError("engagement_unavailable")
         if existing_only:
             _check_file(self.path)
             if expected is not None or not self.engagement_active():
@@ -400,9 +404,9 @@ class LocalTrainingStore:
         # creator takes the directory writer lock, and never the custody ledger within it.
         guard = _initialization_guard(self.path, creator=True) if starting else nullcontext()
         with guard:
-            self._initialize(expected)
+            self._initialize(expected, public_eve_enrollment=_public_eve_enrollment)
 
-    def _initialize(self, expected: str | None) -> None:
+    def _initialize(self, expected: str | None, *, public_eve_enrollment: bool = False) -> None:
         created = False
         if expected is not None:
             # A new store, an unbound backup or a foreign engagement cannot stand in for
@@ -432,6 +436,17 @@ class LocalTrainingStore:
                 if "owner" not in existing:
                     raise TrainingError("scope_mismatch")
                 self._check_owner(db)
+                if public_eve_enrollment:
+                    if "engagement" not in existing:
+                        raise TrainingError("engagement_unavailable")
+                    scope = db.execute(
+                        "SELECT id, withdrawn_at FROM engagement WHERE singleton=1"
+                    ).fetchone()
+                    if scope is None or scope[0] != PUBLIC_EVE_ENGAGEMENT:
+                        raise TrainingError("engagement_mismatch")
+                    if scope[1] is not None:
+                        raise TrainingError("engagement_withdrawn")
+                    return
                 if "engagement" in existing:
                     scope = db.execute("SELECT id FROM engagement WHERE singleton=1").fetchone()
                     if scope is None or not scope[0]:
@@ -449,7 +464,13 @@ class LocalTrainingStore:
                 db.execute("ALTER TABLE datasets ADD COLUMN agreement_revision TEXT")
             db.execute("INSERT OR IGNORE INTO owner VALUES (1,?)", (self.organization,))
             if "engagement" not in existing:
-                db.execute("INSERT INTO engagement(singleton,id) VALUES(1,?)", (uuid.uuid4().hex,))
+                engagement = PUBLIC_EVE_ENGAGEMENT if public_eve_enrollment else uuid.uuid4().hex
+                db.execute("INSERT INTO engagement(singleton,id) VALUES(1,?)", (engagement,))
+
+    @classmethod
+    def for_public_eve_enrollment(cls, path: Path | str, organization: str) -> LocalTrainingStore:
+        """Initialize the dedicated scope after the signed enrollment entry verifies it."""
+        return cls(path, organization, _public_eve_enrollment=True)
 
     @classmethod
     def for_custody(
