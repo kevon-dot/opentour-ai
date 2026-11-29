@@ -27,6 +27,7 @@ SELECTION_FILE = "eve-learning-selection.json"
 REGISTRY_FILE = "pilot-issuer-registry.json"
 EVE = "b4965c4acbb27299078e4f97171530644fcc839f"
 EVE_TASK = "eve.question-evidence.v1"
+PUBLIC_EVE_ENGAGEMENT = "public-eve-rehearsal"
 REF_FIELDS = {
     "tenant",
     "engagement_id",
@@ -182,6 +183,21 @@ def _check_record(grant: Grant, execution_id: str, record: fd.Json) -> None:
         raise ValueError("eve_fit_reservation_changed")
 
 
+def _require_public_intake(directory: Path, spec: fd.Json, revision: object) -> None:
+    """A pending public rehearsal can start only while its exact intake grants training."""
+    if spec["engagement_id"] != PUBLIC_EVE_ENGAGEMENT:
+        return
+    from opentour_cell.pilot.source_intake import check_current_intake
+
+    if not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{64}", revision):
+        raise ValueError("eve_authenticated_public_intake_required")
+    current = check_current_intake(
+        directory, spec["tenant"], spec["engagement_id"], revision, require_training=True
+    )
+    if current["workflow"] != spec["workflow"] or current["dataset_id"] != spec["dataset"]:
+        raise ValueError("eve_authenticated_public_intake_changed")
+
+
 class EveAuthority:
     def __init__(self, directory: Path, organization: str, workspace: str, channel: str) -> None:
         self.directory = directory
@@ -206,6 +222,8 @@ class EveAuthority:
             raise ValueError("eve_fit_reservation_required")
         _check_record(grant, entry.execution_id, entry.record)
         execution = entry.execution
+        if execution.stage == fd.Stage.RESERVED:
+            _require_public_intake(self.directory, spec, entry.record.get("eve_intake_revision"))
         if (
             (not read_only and execution.charged_minor_units != grant.max_cents)
             or (not read_only and execution.cancel_requested)
@@ -358,6 +376,8 @@ class EveAuthority:
 class _EveReservationDispatcher(fd.FitDispatcher):
     """Validate the signed EVE price before preflight and again inside the native charge."""
 
+    public_intake_revision: str | None = None
+
     def _authorize(self, record: fd.Json) -> str:
         try:
             from opentour_cell.pilot.signed_records import PilotRecordRefused
@@ -376,6 +396,7 @@ class _EveReservationDispatcher(fd.FitDispatcher):
             ):
                 raise ValueError("eve_source_bound_reservation_required")
             _check_record(grant, record["execution_id"], record)
+            _require_public_intake(native.directory, spec, record.get("eve_intake_revision"))
             current = EveAuthority(
                 native.directory, native.organization, spec["workspace"], spec["channel"]
             )
@@ -404,6 +425,8 @@ class _EveReservationDispatcher(fd.FitDispatcher):
         self, request: fd.DispatchRequest, expected_id: str | None
     ) -> tuple[fd.Json, fd._Authority]:
         record, standing = super()._admission_record(request, expected_id)
+        if request.engagement == PUBLIC_EVE_ENGAGEMENT:
+            record["eve_intake_revision"] = self.public_intake_revision
         # Image, protected split and absolute deadline are signed but not fields of the
         # dispatch intent. Preserve their original commitment in the native reservation.
         record["eve_proposal_digest"] = self._authorize(record)
@@ -451,7 +474,10 @@ class _EveReservationDispatcher(fd.FitDispatcher):
 
 
 def reservation_dispatcher(
-    dispatcher: fd.FitDispatcher, request: fd.DispatchRequest
+    dispatcher: fd.FitDispatcher,
+    request: fd.DispatchRequest,
+    *,
+    public_intake_revision: str | None = None,
 ) -> fd.FitDispatcher:
     """Choose the checked reserve-only port for the EVE task or its pinned base model."""
     if request.binding.immutable_revision != EVE and request.binding.task != EVE_TASK:
@@ -464,7 +490,7 @@ def reservation_dispatcher(
         or dispatcher.mandates.scope != ledger.mandates.scope
     ):
         raise lr.LedgerHold("fit_intent_requires_reconciliation")
-    return _EveReservationDispatcher(
+    checked = _EveReservationDispatcher(
         ledger=ledger,
         mandates=dispatcher.mandates,
         preflight=dispatcher.preflight,
@@ -475,6 +501,8 @@ def reservation_dispatcher(
         clock=dispatcher.clock,
         lease_seconds=dispatcher.lease_seconds,
     )
+    checked.public_intake_revision = public_intake_revision
+    return checked
 
 
 def scope_from(spec: dict[str, Any]) -> LearningScope:

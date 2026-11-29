@@ -88,6 +88,7 @@ The verifier resolves a current eligible residual, its exact fixed-step recipe, 
 observed model route. It checks the proof commitments and current source under the native
 reservation transaction. A missing, stale, changed or unverified proof holds the action. A
 successful reservation can only seal the first plan or replay an identical plan and reservation.
-The command returns a reservation reference. The existing Slack **Approve and train**
-action starts the separately approved run. Actual optimizer progress, checkpoint recovery,
+The command returns a reservation reference. Slack checks the same committed intake's current
+training authority before it offers or claims the pending reservation. The existing
+**Approve and train** action starts the separately approved run. Actual optimizer progress, checkpoint recovery,
 independent scoring, and provider billing are evidenced by the real pilot.

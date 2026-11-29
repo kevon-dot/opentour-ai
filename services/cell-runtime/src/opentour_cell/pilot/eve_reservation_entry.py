@@ -27,7 +27,7 @@ from opentour_cell.pilot.live_authority import PrivateLiveAuthority
 from opentour_cell.pilot.operating_point import digest
 from opentour_cell.pilot.repair_bundle import _read
 
-ENGAGEMENT = "public-eve-rehearsal"
+ENGAGEMENT = ea.PUBLIC_EVE_ENGAGEMENT
 REGISTRY = "public-eve-rehearsal-training-issuers"
 MANDATE = "public-eve-training-once"
 PROFILE = "eve-24b-qlora"
@@ -424,7 +424,9 @@ def reserve(
         spec["image_id"],
     )
     _need(admission.residual == expected_residual, "eve_authenticated_residual_scope_changed")
-    port = ea.reservation_dispatcher(admission.dispatcher, item.dispatch)
+    port = ea.reservation_dispatcher(
+        admission.dispatcher, item.dispatch, public_intake_revision=item.intake_revision
+    )
     mandates = port.mandates
     _need(
         getattr(mandates, "directory", None) == directory

@@ -5,6 +5,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 from opentour_cell.pilot import autonomous_cycle, cycle_worker
@@ -449,3 +450,58 @@ def test_concurrent_receipts_cannot_move_same_generation_backwards(tmp_path):
     latest = exchange.get("one")
     assert latest["revision"] == running["revision"]
     assert (latest["completed_steps"], latest["active_seconds"]) == (4, 8)
+
+
+def test_public_slack_claim_rechecks_committed_source_authority(tmp_path, monkeypatch):
+    from opentour_cell.pilot import source_intake
+
+    spec = {
+        "engagement_id": ea.PUBLIC_EVE_ENGAGEMENT,
+        "tenant": "generated-tenant",
+        "workflow": "generated-workflow",
+        "dataset": "generated-data",
+        "deadline": int(time.time()) + 60,
+    }
+    grant = ea.Grant(
+        "generated-plan", "generated-fit", "generated-bench", "generated-owner", 25, spec
+    )
+    authority = ea.EveAuthority(tmp_path, spec["tenant"], "generated-team", "generated-channel")
+    execution = fd.Execution(fd.Stage.RESERVED, 1, charged_minor_units=grant.max_cents)
+    record = {"eve_intake_revision": "8" * 64}
+    ledger = Mock()
+    ledger.get.return_value = fd.LedgerEntry(grant.reservation_ref, record, execution, 0, 0)
+    monkeypatch.setattr(ea, "LearningMandates", Mock())
+    monkeypatch.setattr(ea, "MandateFitLedger", Mock(return_value=ledger))
+    # The signed native envelope/record binding is independently exercised above.
+    monkeypatch.setattr(ea, "_check_record", Mock())
+    monkeypatch.setattr(authority, "_check_scan", Mock())
+    current = Mock(side_effect=ValueError("source_training_not_authorized"))
+    monkeypatch.setattr(source_intake, "check_current_intake", current)
+
+    with pytest.raises(ValueError, match="source_training_not_authorized"):
+        authority._reservation(grant, read_only=True)
+    with pytest.raises(ValueError, match="source_training_not_authorized"):
+        authority.claim(grant)
+    current.assert_called_with(
+        tmp_path,
+        spec["tenant"],
+        spec["engagement_id"],
+        record["eve_intake_revision"],
+        require_training=True,
+    )
+    ledger.transition.assert_not_called()
+
+    current.side_effect = None
+    current.return_value = {"workflow": spec["workflow"], "dataset_id": "foreign-data"}
+    with pytest.raises(ValueError, match="eve_authenticated_public_intake_changed"):
+        authority.claim(grant)
+    ledger.transition.assert_not_called()
+
+    del record["eve_intake_revision"]
+    with pytest.raises(ValueError, match="eve_authenticated_public_intake_required"):
+        authority.claim(grant)
+    ledger.transition.assert_not_called()
+
+    record["eve_intake_revision"] = "8" * 64
+    current.return_value["dataset_id"] = spec["dataset"]
+    assert authority._reservation(grant, read_only=True)[1].record == record
