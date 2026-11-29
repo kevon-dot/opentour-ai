@@ -14,6 +14,7 @@ from opentour_cell.pilot import eve_authority as ea
 from opentour_cell.pilot import eve_reservation_entry as entry
 from opentour_cell.pilot import fit_dispatch as fd
 from opentour_cell.pilot import model_connector as mc
+from opentour_cell.pilot import source_intake
 
 
 def stamp(second):
@@ -622,11 +623,14 @@ def test_composed_reservation_rechecks_private_evidence(tmp_path, host_probe, mo
     monkeypatch.setattr(live.sr, "PilotVerifier", Mock(return_value=SimpleNamespace(verify=signed)))
     monkeypatch.setattr(live, "EveScanService", Mock())
     live.LearningMandates(directory, spec["tenant"], entry.ENGAGEMENT, owner=spec["reviewer"])
-    monkeypatch.setattr(
-        live.source_intake,
-        "check_current_intake",
-        Mock(return_value={"workflow": spec["workflow"], "dataset_id": spec["dataset"]}),
-    )
+    current_source = {
+        "workflow": spec["workflow"],
+        "dataset_id": spec["dataset"],
+        "training_authorized": True,
+        "training_expires_at": spec["deadline"],
+        "confirmed_recurring_error": False,
+    }
+    monkeypatch.setattr(source_intake, "check_current_intake", Mock(return_value=current_source))
 
     def verified(*_args, verify_capture_origin, verify_protected_membership):
         assert verify_capture_origin(origin)
@@ -661,6 +665,10 @@ def test_composed_reservation_rechecks_private_evidence(tmp_path, host_probe, mo
     assert admission.dispatcher._receipt(item.dispatch)["snapshot_ref"] == spec["source_snapshot"]
     assert signed.call_count == 3
     assert all(call.args[1] == live.sr.GRANT_PURPOSE for call in signed.call_args_list)
+    current_source["training_authorized"] = False
+    assert admission.current() is False
+    assert admission.dispatcher.routing.read(item.dispatch.evaluation_id) is None
+    current_source["training_authorized"] = True
 
     for path in (source_file, proofs / "development-judgments.json", proofs / live.REVIEW_FILE):
         before = path.read_bytes()

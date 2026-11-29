@@ -16,7 +16,7 @@ from typing import Any
 from opentour_cell.pilot import fit_dispatch as fd
 from opentour_cell.pilot import learning_runs as lr
 from opentour_cell.pilot.eve_exchange import Exchange, digest, run_ref
-from opentour_cell.pilot.learning_mandate import LearningMandates
+from opentour_cell.pilot.learning_mandate import PUBLIC_EVE_MANDATE, LearningMandates
 from opentour_cell.pilot.mandate_fit_ledger import MandateFitLedger
 from opentour_cell.pilot.operating_point import digest as plan_digest
 from opentour_cell.pilot.repair_bundle import _read
@@ -183,16 +183,35 @@ def _check_record(grant: Grant, execution_id: str, record: fd.Json) -> None:
         raise ValueError("eve_fit_reservation_changed")
 
 
-def _require_public_intake(directory: Path, spec: fd.Json, revision: object) -> None:
-    """A pending public rehearsal can start only while its exact intake grants training."""
-    if spec["engagement_id"] != PUBLIC_EVE_ENGAGEMENT:
-        return
-    from opentour_cell.pilot.source_intake import check_current_intake
+def check_public_training_intake(
+    directory: Path, organization: str, mandate_id: str, revision: object, *, deadline: int
+) -> fd.Json:
+    """Read explicit training consent for the dedicated public EVE rehearsal."""
+    from opentour_cell.pilot import source_intake
 
+    if mandate_id != PUBLIC_EVE_MANDATE:
+        raise ValueError("eve_public_mandate_required")
     if not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{64}", revision):
         raise ValueError("eve_authenticated_public_intake_required")
-    current = check_current_intake(
-        directory, spec["tenant"], spec["engagement_id"], revision, require_training=True
+    # The verified paired EVE residual, checked by reserve, supplies recurrence on this route.
+    current = source_intake.check_current_intake(
+        directory, organization, PUBLIC_EVE_ENGAGEMENT, revision
+    )
+    expiry = current["training_expires_at"]
+    source_intake.require(
+        current["training_authorized"] is True and type(expiry) is int and time.time() < expiry,
+        "source_training_not_authorized",
+    )
+    source_intake.require(deadline <= expiry, "eve_fit_outside_source_consent_window")
+    return current
+
+
+def _require_public_intake(directory: Path, spec: fd.Json, revision: object) -> None:
+    """Check the exact committed public intake before admission or an active permit."""
+    if spec["engagement_id"] != PUBLIC_EVE_ENGAGEMENT:
+        return
+    current = check_public_training_intake(
+        directory, spec["tenant"], spec["mandate_id"], revision, deadline=spec["deadline"]
     )
     if current["workflow"] != spec["workflow"] or current["dataset_id"] != spec["dataset"]:
         raise ValueError("eve_authenticated_public_intake_changed")

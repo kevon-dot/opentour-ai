@@ -18,7 +18,7 @@ from opentour_journal.models import strict_json
 
 from opentour_cell.pilot import eve_authority as ea
 from opentour_cell.pilot import eve_reservation_entry as entry
-from opentour_cell.pilot import eve_task, source_intake
+from opentour_cell.pilot import eve_task
 from opentour_cell.pilot import fit_dispatch as fd
 from opentour_cell.pilot import model_connector as mc
 from opentour_cell.pilot import repair_routing as rr
@@ -506,12 +506,12 @@ def compose(directory: Path, proofs: Path, item: entry.Prepared) -> entry.Admiss
             if time.time() >= host.valid_until:
                 return False
             service.check_proposal(spec, claim=False)
-            source = source_intake.check_current_intake(
+            source = ea.check_public_training_intake(
                 directory,
                 spec["tenant"],
-                entry.ENGAGEMENT,
+                spec["mandate_id"],
                 item.intake_revision,
-                require_training=True,
+                deadline=spec["deadline"],
             )
             return bool(
                 source["workflow"] == spec["workflow"]

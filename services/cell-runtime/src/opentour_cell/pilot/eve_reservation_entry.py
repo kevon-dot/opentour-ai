@@ -23,13 +23,13 @@ from opentour_cell.pilot import model_connector as mc
 from opentour_cell.pilot import signed_records as sr
 from opentour_cell.pilot.eve_scan import EveScanService
 from opentour_cell.pilot.intake_mcp import IntakePrincipal
+from opentour_cell.pilot.learning_mandate import PUBLIC_EVE_MANDATE as MANDATE
 from opentour_cell.pilot.live_authority import PrivateLiveAuthority
 from opentour_cell.pilot.operating_point import digest
 from opentour_cell.pilot.repair_bundle import _read
 
 ENGAGEMENT = ea.PUBLIC_EVE_ENGAGEMENT
 REGISTRY = "public-eve-rehearsal-training-issuers"
-MANDATE = "public-eve-training-once"
 PROFILE = "eve-24b-qlora"
 DRAFT_SCHEMA = "opentour.pilot.eve-reservation-draft.v1"
 HOST_FIELDS = frozenset({"case_ref", "family_ref", "messages", "answer"})
@@ -198,7 +198,7 @@ def _checked_inputs(directory: Path, draft: dict[str, Any], native_development: 
 
 
 def _native_source(
-    directory: Path, service: EveScanService, owner: str, intake_revision: str
+    directory: Path, service: EveScanService, owner: str, intake_revision: str, *, deadline: int
 ) -> NativeSource:
     with service.current(owner, write=False) as discovery:
         _need(
@@ -213,8 +213,8 @@ def _native_source(
             _need(
                 live.can_inspect and live.engagement_epoch == ENGAGEMENT, "eve_public_scope_changed"
             )
-            intake = source_intake.check_current_intake(
-                directory, organization, ENGAGEMENT, intake_revision, require_training=True
+            intake = ea.check_public_training_intake(
+                directory, organization, MANDATE, intake_revision, deadline=deadline
             )
             store = lr.LocalLearningRunGrant(directory / ea.SELECTION_FILE).store
             _, source_grant = source_intake._verified_marker(store, intake_revision)
@@ -372,7 +372,9 @@ def prepare(
     _need(pin.registry_id == REGISTRY, "eve_training_only_root_required")
     draft = _draft(strict_json(_read(draft_path, 32768)))
     service = EveScanService(directory, organization, workspace, channel, existing_only=True)
-    context = _native_source(directory, service, owner, draft["intake_revision"])
+    context = _native_source(
+        directory, service, owner, draft["intake_revision"], deadline=draft["deadline"]
+    )
     _checked_inputs(directory, draft, context.development_count)
     registry_path = directory / "eve-registry.json"
     # Enforce private permissions before passing the installed registry to its owning reader.

@@ -3,8 +3,10 @@
 Run this entry as the installed worker OS user on the private training-only rehearsal. The worker
 kit pins the `public-eve-rehearsal-training-issuers` root. The selected owner must have the current
 private Slack scope and enrolled `public-eve-training-once` standing mandate. A current watching
-scan must match the admitted intake's native source receipt. An unsigned preview gives no compute
-or training authority.
+scan must match the admitted intake's native source receipt. The native grant must authorize
+training through the proposed deadline. The verifier establishes recurrence from the observed
+paired EVE residual before reservation. An unsigned preview gives no compute or training
+authority.
 
 Use the pinned worker Python and the installed zipapp. Set the paths and scope to the values
 already approved for the private site.
