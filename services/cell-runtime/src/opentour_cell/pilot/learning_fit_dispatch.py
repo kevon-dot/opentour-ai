@@ -6,6 +6,7 @@ from collections.abc import Callable
 
 from opentour_cell.pilot import fit_dispatch as fd
 from opentour_cell.pilot import learning_runs as lr
+from opentour_cell.pilot.eve_authority import reservation_dispatcher
 
 
 class LearningFitLedger:
@@ -53,7 +54,9 @@ class LearningFitLedger:
     def lookup(self, intent: lr.FitIntent) -> lr.FitReservation | None:
         request, execution_id = self._binding(intent)
         try:
-            entry = self.dispatcher.lookup_reserved(request, expected_id=execution_id)
+            entry = reservation_dispatcher(self.dispatcher, request).lookup_reserved(
+                request, expected_id=execution_id
+            )
         except fd.DispatchError as exc:
             raise lr.LedgerHold("fit_intent_requires_reconciliation") from exc
         if entry is None:
@@ -67,7 +70,7 @@ class LearningFitLedger:
     def _reserve(
         self, request: fd.DispatchRequest, execution_id: str, key: str
     ) -> lr.FitReservation:
-        status = self.dispatcher.reserve_only(
+        status = reservation_dispatcher(self.dispatcher, request).reserve_only(
             request, client=self.client, operation_key=key, expected_id=execution_id
         )
         if status.execution_id != execution_id or not status.charged:
