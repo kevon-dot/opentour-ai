@@ -251,7 +251,12 @@ def _correction_lineage(store: Any, intake_revision: str, residual: set[str]) ->
     return _sha(eb.canonical(lineage))
 
 
-def verify_public_residual(
+def evaluation_revision(operator: dict[str, object], correction_lineage_sha256: str) -> str:
+    """Derive the revision from the already authenticated review and sealed lineage."""
+    return _sha(eb.canonical([operator, correction_lineage_sha256]))
+
+
+def _resolve_public_residual(
     service: Any,
     actor: str,
     intake_revision: str,
@@ -263,15 +268,8 @@ def verify_public_residual(
     development: bytes,
     protected: bytes,
     *,
-    verify_capture_origin: Callable[[CaptureOrigin], bool],
-    verify_protected_membership: Callable[[ProtectedMembershipOrigin], bool],
-) -> PublicResidual:
-    """Verify a dual-signed training approval and both installed custody checks.
-
-    The capture witness authenticates provider inference. The frozen membership receipt
-    authenticates fingerprints produced from the protected prompts without exposing them
-    to training. This function verifies evidence only and has no reservation or release API.
-    """
+    check_custody: Callable[[CaptureOrigin, ProtectedMembershipOrigin], None] | None,
+) -> PublicResidual | str:
     sr = importlib.import_module("opentour_cell.pilot.signed_records")
     bundle = importlib.import_module("opentour_cell.pilot.repair_bundle")
     registry = bundle._read(service.directory / "pilot-issuer-registry.json", sr.MAX_CONFIG_BYTES)
@@ -333,11 +331,6 @@ def verify_public_residual(
         capture_digest=receipt["capture_digest"],
         model_revision=eve.BASE_REVISION,
     )
-    try:
-        witnessed = verify_capture_origin(origin)
-    except (OSError, ValueError, RuntimeError):
-        raise eb.BenchmarkError("observed_capture_required") from None
-    _need(witnessed is True, "observed_capture_required")
     residual, roots, verified, fixes, regressions = _reviewed_residual(
         operator["reviews"], judgments, runs, cases, manifest
     )
@@ -347,18 +340,18 @@ def verify_public_residual(
         heldout_content_digest=manifest.body["heldout"]["content_digest"],
         protected_sha256=protected_sha,
     )
-    try:
-        verified_membership = verify_protected_membership(membership_origin)
-    except (OSError, ValueError, RuntimeError):
-        raise eb.BenchmarkError("frozen_protected_membership_required") from None
-    _need(verified_membership is True, "frozen_protected_membership_required")
+    if check_custody is not None:
+        check_custody(origin, membership_origin)
     with scan.current_capture_binding(service, actor, intake_revision) as (live_binding, store):
         _need(capture_binding == live_binding, "public_training_scan_changed")
     lineage = _correction_lineage(store, intake_revision, residual)
     with scan.current_capture_binding(service, actor, intake_revision) as (live_binding, _):
         _need(capture_binding == live_binding, "public_training_scan_changed")
+    revision = evaluation_revision(operator, lineage)
+    if check_custody is None:
+        return revision
     return PublicResidual(
-        evaluation_revision=_sha(eb.canonical([operator, lineage])),
+        evaluation_revision=revision,
         source_revision=capture_binding["source_revision"],
         intake_revision=intake_revision,
         authority_revision=capture_binding["authority_revision"],
@@ -376,3 +369,79 @@ def verify_public_residual(
         fixes=fixes,
         regressions=regressions,
     )
+
+
+def prepare_evaluation_revision(
+    service: Any,
+    actor: str,
+    intake_revision: str,
+    manifest: eb.FrozenManifest,
+    judgments: Sequence[eb.ReferenceJudgment],
+    max_new_tokens: int,
+    receipt: dict[str, Any],
+    approval: bytes,
+    development: bytes,
+    protected: bytes,
+) -> str:
+    """Project the unsigned draft revision without reserving or establishing custody."""
+    revision = _resolve_public_residual(
+        service,
+        actor,
+        intake_revision,
+        manifest,
+        judgments,
+        max_new_tokens,
+        receipt,
+        approval,
+        development,
+        protected,
+        check_custody=None,
+    )
+    assert isinstance(revision, str)
+    return revision
+
+
+def verify_public_residual(
+    service: Any,
+    actor: str,
+    intake_revision: str,
+    manifest: eb.FrozenManifest,
+    judgments: Sequence[eb.ReferenceJudgment],
+    max_new_tokens: int,
+    receipt: dict[str, Any],
+    approval: bytes,
+    development: bytes,
+    protected: bytes,
+    *,
+    verify_capture_origin: Callable[[CaptureOrigin], bool],
+    verify_protected_membership: Callable[[ProtectedMembershipOrigin], bool],
+) -> PublicResidual:
+    """Verify the operator review, actual capture origin and frozen membership custody."""
+
+    def check_custody(origin: CaptureOrigin, membership: ProtectedMembershipOrigin) -> None:
+        try:
+            witnessed = verify_capture_origin(origin)
+        except (OSError, ValueError, RuntimeError):
+            raise eb.BenchmarkError("observed_capture_required") from None
+        _need(witnessed is True, "observed_capture_required")
+        try:
+            verified = verify_protected_membership(membership)
+        except (OSError, ValueError, RuntimeError):
+            raise eb.BenchmarkError("frozen_protected_membership_required") from None
+        _need(verified is True, "frozen_protected_membership_required")
+
+    result = _resolve_public_residual(
+        service,
+        actor,
+        intake_revision,
+        manifest,
+        judgments,
+        max_new_tokens,
+        receipt,
+        approval,
+        development,
+        protected,
+        check_custody=check_custody,
+    )
+    assert isinstance(result, PublicResidual)
+    return result

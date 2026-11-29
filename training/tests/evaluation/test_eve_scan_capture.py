@@ -31,6 +31,7 @@ def site(tmp_path, monkeypatch):
         "mandate_id": "mandate",
         "discovery_revision": "c" * 64,
         "authority_revision": "d" * 64,
+        "binding": "generated-watch-binding",
     }
     watch = dict(
         state="watching",
@@ -67,8 +68,8 @@ def site(tmp_path, monkeypatch):
     service = SimpleNamespace(
         directory=tmp_path,
         current=auth,
-        db=lambda: nullcontext("scan-db"),
-        row=lambda db, scope: watch,
+        read_db=lambda: nullcontext("scan-db"),
+        existing_row=lambda db, binding: watch,
     )
     store = object()
 

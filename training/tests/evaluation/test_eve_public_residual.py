@@ -261,3 +261,31 @@ def test_protected_membership_requires_trusted_frozen_derivation(evidence):
     evidence.approval["protected_sha256"] = sha(evidence.args["protected"])
     with pytest.raises(eb.BenchmarkError, match="frozen_protected_membership_required"):
         live.verify_public_residual(**evidence.args)
+
+
+def draft_arguments(args):
+    return {key: value for key, value in args.items() if not key.startswith("verify_")}
+
+
+def test_preparation_returns_only_the_exact_unsigned_evaluation_revision(evidence):
+    draft = live.prepare_evaluation_revision(**draft_arguments(evidence.args))
+    verified = live.verify_public_residual(**evidence.args)
+    assert isinstance(draft, str) and draft == verified.evaluation_revision
+    assert draft == sha(eb.canonical([evidence.approval, verified.correction_lineage_sha256]))
+
+    evidence.args["verify_capture_origin"] = lambda _: False
+    with pytest.raises(eb.BenchmarkError, match="observed_capture_required"):
+        live.verify_public_residual(**evidence.args)
+    assert live.prepare_evaluation_revision(**draft_arguments(evidence.args)) == draft
+
+
+@pytest.mark.parametrize("changed", ("watch", "correction", "capture"))
+def test_preparation_holds_on_stale_or_unsealed_evidence(evidence, changed):
+    if changed == "watch":
+        evidence.site.watch["generation"] += 1
+    elif changed == "correction":
+        del evidence.site.rows[1]["outcome_id"]
+    else:
+        evidence.args["receipt"]["events"][0]["raw_response"] += "tampered"
+    with pytest.raises((eb.BenchmarkError, ValueError)):
+        live.prepare_evaluation_revision(**draft_arguments(evidence.args))

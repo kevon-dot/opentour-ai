@@ -46,9 +46,9 @@ def current_capture_binding(
             ledger.guard_evaluation_source(
                 current["mandate_id"], source["run_id"], actor=source["delegate"]
             ) as admitted,
-            service.db() as db,
+            service.read_db() as db,
         ):
-            row = service.row(db, current)
+            row = service.existing_row(db, current["binding"])
             _need(
                 row["state"] == "watching"
                 and row["source"]
