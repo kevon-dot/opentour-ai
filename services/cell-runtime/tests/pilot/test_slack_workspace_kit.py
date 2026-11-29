@@ -338,6 +338,9 @@ def test_reproducible_kit_runs_isolated_data_mcp_and_slack_entrypoints(tmp_path,
         "generated-intake",
         "generated-supplied",
     }
+    # This archive uses a packaging sentinel in place of the runtime signature verifier.
+    # An explicit delivery recipient requires a genuine root for the runtime delivery check.
+    del example["recipient"]
     example["directory"] = str(private)
     config.write_text(json.dumps(example))
     config.chmod(0o600)
