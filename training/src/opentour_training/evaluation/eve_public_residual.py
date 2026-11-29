@@ -39,6 +39,15 @@ class CaptureOrigin:
 
 
 @dataclass(frozen=True)
+class ProtectedMembershipOrigin:
+    """Exact frozen held-out membership whose collector the installer must verify."""
+
+    manifest_digest: str
+    heldout_content_digest: str
+    protected_sha256: str
+
+
+@dataclass(frozen=True)
 class PublicResidual:
     """Verified current residual and exact input commitments for reservation composition."""
 
@@ -169,7 +178,6 @@ def _check_fit_inputs(
     manifest: eb.FrozenManifest,
 ) -> None:
     task = importlib.import_module("opentour_cell.pilot.eve_task")
-    worker = importlib.import_module("opentour_cell.pilot.eve_worker")
     key = {ref.case_id: ref for ref in refs}
     expected = []
     for row in sorted(cases, key=lambda item: item["case_id"]):
@@ -189,24 +197,24 @@ def _check_fit_inputs(
         )
         expected.append(
             {
-                "case_ref": worker._host_ref("case", cid),
-                "family_ref": worker._host_ref("family", family),
-                "messages": worker._host_messages(case),
+                "case_ref": task.host_fit_ref("case", cid),
+                "family_ref": task.host_fit_ref("family", family),
+                "messages": task.host_fit_messages(case),
                 "answer": ref.answer,
             }
         )
-    _need(development == worker._host_json(expected), "exact_fit_input_lineage_mismatch")
+    _need(development == task.host_fit_json(expected), "exact_fit_input_lineage_mismatch")
     membership = json.loads(protected)
     _need(
         isinstance(membership, dict)
         and set(membership) == {"case_refs", "family_refs", "prompt_digests"}
         and all(isinstance(value, list) for value in membership.values())
-        and protected == worker._host_json(membership),
+        and protected == task.host_fit_json(membership),
         "protected_membership_mismatch",
     )
     for name, kind in (("case", "case_ids"), ("family", "family_ids")):
         actual = membership[f"{name}_refs"]
-        required = {worker._host_ref(name, value) for value in manifest.body["heldout"][kind]}
+        required = {task.host_fit_ref(name, value) for value in manifest.body["heldout"][kind]}
         _need(
             len(actual) == len(required)
             and all(isinstance(value, str) for value in actual)
@@ -217,7 +225,7 @@ def _check_fit_inputs(
     _need(
         len(prompts) == len(manifest.body["heldout"]["case_ids"])
         and all(isinstance(value, str) and _HEX.fullmatch(value) for value in prompts)
-        and not set(prompts) & {_sha(worker._host_json(item["messages"])) for item in expected},
+        and not set(prompts) & {_sha(task.host_fit_json(item["messages"])) for item in expected},
         "protected_prompt_overlap",
     )
 
@@ -256,12 +264,13 @@ def verify_public_residual(
     protected: bytes,
     *,
     verify_capture_origin: Callable[[CaptureOrigin], bool],
+    verify_protected_membership: Callable[[ProtectedMembershipOrigin], bool],
 ) -> PublicResidual:
-    """Verify a dual-signed training approval and require a trusted host-origin check.
+    """Verify a dual-signed training approval and both installed custody checks.
 
-    The installed caller supplies its capture-origin verifier. A structured capture file
-    or its checksum cannot prove that provider inference occurred. This function neither
-    reserves training nor establishes independent evaluation or release authority.
+    The capture witness authenticates provider inference. The frozen membership receipt
+    authenticates fingerprints produced from the protected prompts without exposing them
+    to training. This function verifies evidence only and has no reservation or release API.
     """
     sr = importlib.import_module("opentour_cell.pilot.signed_records")
     bundle = importlib.import_module("opentour_cell.pilot.repair_bundle")
@@ -333,6 +342,16 @@ def verify_public_residual(
         operator["reviews"], judgments, runs, cases, manifest
     )
     _check_fit_inputs(development, protected, residual, cases, judgments, manifest)
+    membership_origin = ProtectedMembershipOrigin(
+        manifest_digest=manifest.manifest_digest,
+        heldout_content_digest=manifest.body["heldout"]["content_digest"],
+        protected_sha256=protected_sha,
+    )
+    try:
+        verified_membership = verify_protected_membership(membership_origin)
+    except (OSError, ValueError, RuntimeError):
+        raise eb.BenchmarkError("frozen_protected_membership_required") from None
+    _need(verified_membership is True, "frozen_protected_membership_required")
     with scan.current_capture_binding(service, actor, intake_revision) as (live_binding, store):
         _need(capture_binding == live_binding, "public_training_scan_changed")
     lineage = _correction_lineage(store, intake_revision, residual)

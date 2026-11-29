@@ -128,6 +128,14 @@ def evidence(tmp_path, site, inference, monkeypatch):
         "development": development,
         "protected": protected,
         "verify_capture_origin": lambda origin: origin.host_ref == "generated-host",
+        "verify_protected_membership": lambda binding: (
+            binding
+            == live.ProtectedMembershipOrigin(
+                site.manifest.manifest_digest,
+                site.manifest.body["heldout"]["content_digest"],
+                sha(protected),
+            )
+        ),
     }
     return SimpleNamespace(
         args=args,
@@ -243,4 +251,13 @@ def test_refuses_noncanonical_protected_fingerprint_payload(evidence):
     evidence.args["protected"] = protected
     evidence.approval["protected_sha256"] = sha(protected)
     with pytest.raises(eb.BenchmarkError, match="protected_membership_mismatch"):
+        live.verify_public_residual(**evidence.args)
+
+
+def test_protected_membership_requires_trusted_frozen_derivation(evidence):
+    membership = json.loads(evidence.args["protected"])
+    membership["prompt_digests"] = ["4" * 64]
+    evidence.args["protected"] = eve_worker._host_json(membership)
+    evidence.approval["protected_sha256"] = sha(evidence.args["protected"])
+    with pytest.raises(eb.BenchmarkError, match="frozen_protected_membership_required"):
         live.verify_public_residual(**evidence.args)
