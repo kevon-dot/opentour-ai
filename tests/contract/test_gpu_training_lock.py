@@ -92,6 +92,22 @@ def test_setup_and_control_images_never_reference_the_gpu_project():
     )
 
 
+def test_eve_trainer_image_includes_the_shared_model_pin():
+    source = "training/src/opentour_training/training/eve_model_pin.py"
+    dockerfile = ROOT / "infrastructure/images/eve-trainer.Dockerfile"
+    copies = [
+        shlex.split(line)
+        for line in dockerfile.read_text().splitlines()
+        if line.startswith("COPY ")
+    ]
+    destination = "/opt/venv/lib/python3.12/site-packages/opentour_training/training/"
+    assert any(source in copy[1:-1] and copy[-1] == destination for copy in copies)
+    context = dockerfile.with_suffix(dockerfile.suffix + ".dockerignore").read_text()
+    assert f"!{source}" in context.splitlines()
+    workflow = (ROOT / ".github/workflows/eve-trainer-image.yml").read_text()
+    assert f"      - '{source}'" in workflow.splitlines()
+
+
 def test_gpu_lock_exists_with_hashes_for_every_artifact():
     lock = gpu_lock()
     assert lock["requires-python"] == "==3.12.16"
