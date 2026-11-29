@@ -432,7 +432,7 @@ def host_probe(proposal):
         "estimated_all_in_cents": 20,
         "capability_receipt_ref": item.dispatch.capability_receipt_ref,
         "capture_witness_sha256": "5" * 64,
-        "capture_digest": "sha256:" + "6" * 64,
+        "capture_digest": "6" * 64,
         "benchmark_manifest_digest": "sha256:" + "7" * 64,
         "request_sha256": "8" * 64,
     }
@@ -464,6 +464,8 @@ def host_probe(proposal):
         {"tokenizer_sha256": "0" * 64},
         {"free_disk_bytes": 149_999_999_999},
         {"trainer_ready": False},
+        {"capture_digest": "sha256:" + "6" * 64},
+        {"benchmark_manifest_digest": "7" * 64},
     ],
 )
 def test_signed_host_binding_refuses_wrong_host_readiness_or_price(host_probe, changed):

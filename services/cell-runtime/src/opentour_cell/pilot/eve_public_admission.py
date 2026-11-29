@@ -94,6 +94,7 @@ _HEX_FIELDS = {
     "template_sha256",
     "image_manifest_sha256",
     "capture_witness_sha256",
+    "capture_digest",
     "request_sha256",
 }
 _NUMBERS = {
@@ -155,10 +156,7 @@ def _host_from_payload(payload: dict[str, object], item: entry.Prepared, now: fl
     _need(
         all(type(observation[field]) is int for field in _PRICE | _NUMBERS)
         and all(_matches(observation[field], _HASH) for field in _HEX_FIELDS)
-        and all(
-            _matches(observation[field], _DIGEST)
-            for field in ("capture_digest", "benchmark_manifest_digest")
-        )
+        and _matches(observation["benchmark_manifest_digest"], _DIGEST)
         and _matches(observation["ssh_host_sha256"], _SSH),
         "eve_precharge_host_receipt_invalid",
     )
