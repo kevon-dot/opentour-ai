@@ -11,6 +11,9 @@ on:
       - 'training/src/opentour_training/training/eve_run.py'
       - 'training/src/opentour_training/training/eve_model_pin.py'
       - 'training/src/opentour_training/training/eve_host.py'
+      - 'training/src/opentour_training/training/eve_dev_capture.py'
+      - 'training/src/opentour_training/evaluation/__init__.py'
+      - 'training/src/opentour_training/evaluation/eve_capture_contract.py'
       - 'services/cell-runtime/src/opentour_cell/pilot/eve_scan.py'
       - 'services/cell-runtime/tests/pilot/test*eve*.py'
       - 'services/cell-runtime/src/opentour_cell/pilot/eve_exchange.py'
@@ -79,6 +82,12 @@ jobs:
           isolated=(--rm --pull never --network none --read-only --cap-drop ALL --security-opt no-new-privileges --tmpfs /tmp:rw,nosuid,nodev,size=1g)
           docker run "${isolated[@]}" "$image" --help
           for op in serve fit status pause resume stop replay; do docker run "${isolated[@]}" "$image" "$op" --help; done
+          capture_cli=(docker run "${isolated[@]}" --entrypoint /opt/venv/bin/python "$image" -I -B -m opentour_training.training.eve_dev_capture)
+          "${capture_cli[@]}" --help
+          capture_status=0
+          capture_hold=$("${capture_cli[@]}" --request /missing/request.json --request-sha256 "$(printf '%064d' 0)" --model-dir /model --output /tmp/capture.json) || capture_status=$?
+          [[ "$capture_status" -eq 2 ]]
+          jq -e '. == {"state":"held","reason":"development_capture_unavailable"}' <<<"$capture_hold"
           docker run "${isolated[@]}" --mount "type=bind,src=$PWD/training/profiles,dst=/qualification,readonly" --mount "type=bind,src=$out/cpu,dst=/output" --entrypoint /opt/venv/bin/python "$image" -I -B -c 'import runpy,sys;sys.path.insert(0,"/qualification");sys.argv=["qualify", "--receipt", "/output/receipt.json"];runpy.run_path("/qualification/qualify_eve_resume_cpu.py",run_name="__main__")'
           docker run "${isolated[@]}" --mount "type=bind,src=$PWD/training/profiles,dst=/qualification,readonly" --mount "type=bind,src=$out/cpu,dst=/output" --entrypoint /opt/venv/bin/python "$image" -I -B -c 'import runpy,sys;sys.path.insert(0,"/qualification");runpy.run_path("/qualification/qualify_eve_worker_cpu.py",run_name="__main__")' --receipt /output/worker.json --image-id "$image"
           sudo chown -R "$(id -u):$(id -g)" "$out/cpu"

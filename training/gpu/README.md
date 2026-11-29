@@ -27,6 +27,22 @@ The workflow publishes the tested trainer to GHCR and attaches the small checksu
 Pull the immutable manifest in `registry-ref.txt` and verify the local Docker image ID against
 `image-id.txt`. The manifest digest and the image configuration digest identify different objects.
 
+## Capture development outputs before fitting
+
+Use the same verified image for the paired pinned-base capture. With only the canonical
+development request and base-model files mounted read-only, mount a separate private output
+directory. Keep the container offline and use the verified request digest. Override the
+entrypoint with `/opt/venv/bin/python` and pass these arguments:
+
+```sh
+-I -B -m opentour_training.training.eve_dev_capture \
+  --request /capture-in/request.json --request-sha256 "$REQUEST_SHA256" \
+  --model-dir /model --output /capture-out/capture.json
+```
+
+The output contains the two base-model responses for each development case. No held-out case,
+reference judgment, adapter or optimizer input is required.
+
 ## Connect the installed worker
 
 On a qualified host, the installed Slack adapter consumes `eve-learning-selection.json` in its
