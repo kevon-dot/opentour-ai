@@ -20,7 +20,7 @@ jobs:
           persist-credentials: false
       - name: Exercise the single journal and isolated generated trainer
         env:
-          PYTHONPATH: services/cell-runtime/src
+          PYTHONPATH: services/cell-runtime/src:training/src
           PYTHONDONTWRITEBYTECODE: '1'
         run: |
-          /usr/bin/python3 -m unittest discover -v -s tests/qualification -p test_eve_remote_exchange.py
+          /usr/bin/python3 -m unittest discover -v -s tests/qualification -p 'test_eve*exchange*.py'
