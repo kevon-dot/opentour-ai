@@ -30,10 +30,12 @@ KEY_ROLES = {
     f"{label}-{member}": role for label, role in ISSUERS.items() for member in ("primary", "backup")
 }
 KEY_ROLES["owner"] = sr.CUSTOMER_OWNER
-PUBLIC_PROFILE = "four-key-public-eve"
+PUBLIC_PROFILE = "managed-public-eve-training"
 PUBLIC_ENGAGEMENT = "public-eve-rehearsal"
-PUBLIC_REGISTRY = "public-eve-rehearsal-issuers"
-PUBLIC_KEY_ROLES = {name: role for name, role in KEY_ROLES.items() if not name.endswith("-backup")}
+PUBLIC_REGISTRY = "public-eve-rehearsal-training-issuers"
+PUBLIC_KEY_ROLES = {
+    name: KEY_ROLES[name] for name in ("root-primary", "custodian-primary", "owner")
+}
 PUBLIC_MAX_VALIDITY = timedelta(days=7)
 EVE_CONSENT = {sr.GRANT_PURPOSE, sr.ROUTING_POLICY_PURPOSE, sr.SPEND_MANDATE_PURPOSE}
 ROOT_FILE = "pilot-registry-root.json"
@@ -49,7 +51,7 @@ class CeremonyError(ValueError):
     """A fixed public diagnostic for the ceremony operator."""
 
 
-def blank_manifest(*, four_key_public: bool = False) -> bytes:
+def blank_manifest(*, managed_public: bool = False) -> bytes:
     manifest: dict[str, object] = {
         "registry_id": None,
         "engagement_id": None,
@@ -58,7 +60,7 @@ def blank_manifest(*, four_key_public: bool = False) -> bytes:
         "consent_purposes": [],
         "fingerprints": dict.fromkeys(KEY_ROLES),
     }
-    if four_key_public:
+    if managed_public:
         manifest.update(
             profile=PUBLIC_PROFILE,
             registry_id=PUBLIC_REGISTRY,
@@ -92,20 +94,20 @@ def materials(directory: Path) -> tuple[dict[str, bytes], dict[str, dict[str, An
     }
     if not isinstance(request, dict):
         raise CeremonyError("invalid_ceremony_request")
-    four_key_public = "profile" in request
-    if four_key_public:
+    managed_public = "profile" in request
+    if managed_public:
         required.add("profile")
         if request["profile"] != PUBLIC_PROFILE:
             raise CeremonyError("unknown_ceremony_profile")
     if set(request) != required:
         raise CeremonyError("invalid_ceremony_request")
     scope = request["engagement_id"], request["registry_id"]
-    if four_key_public and scope != (PUBLIC_ENGAGEMENT, PUBLIC_REGISTRY):
-        raise CeremonyError("four_key_public_scope_mismatch")
-    if not four_key_public and (scope[0] == PUBLIC_ENGAGEMENT or scope[1] == PUBLIC_REGISTRY):
-        raise CeremonyError("four_key_public_profile_required")
-    key_roles = PUBLIC_KEY_ROLES if four_key_public else KEY_ROLES
-    max_validity = PUBLIC_MAX_VALIDITY if four_key_public else sr.MAX_VALIDITY
+    if managed_public and scope != (PUBLIC_ENGAGEMENT, PUBLIC_REGISTRY):
+        raise CeremonyError("managed_public_scope_mismatch")
+    if not managed_public and (scope[0] == PUBLIC_ENGAGEMENT or scope[1] == PUBLIC_REGISTRY):
+        raise CeremonyError("managed_public_profile_required")
+    key_roles = PUBLIC_KEY_ROLES if managed_public else KEY_ROLES
+    max_validity = PUBLIC_MAX_VALIDITY if managed_public else sr.MAX_VALIDITY
     for field in ("engagement_id", "registry_id"):
         identifier = TypeAdapter(Id).validate_python(request[field])
         if (
@@ -136,8 +138,8 @@ def materials(directory: Path) -> tuple[dict[str, bytes], dict[str, dict[str, An
     expected = request["fingerprints"]
     if not isinstance(expected, dict) or set(expected) != set(key_roles):
         raise CeremonyError(
-            "all_five_confirmed_fingerprints_required"
-            if four_key_public
+            "all_three_confirmed_fingerprints_required"
+            if managed_public
             else "all_nine_confirmed_fingerprints_required"
         )
     purposes = {
@@ -205,17 +207,18 @@ def materials(directory: Path) -> tuple[dict[str, bytes], dict[str, dict[str, An
     }
     # The two key-possession probes have no candidate, result, artifact, score or release.
     # Bind them to this ceremony's exact public registry and enrolment.
-    for label, purpose in WITNESSES.items():
-        files[f"{label}-sentinel.transcript.json"] = transcript(
-            purpose,
-            {
-                **timing,
-                "engagement_id": request["engagement_id"],
-                "kind": "opentour.pilot.key-ceremony-sentinel.v1",
-                "registry_transcript_sha256": sha256(files[REGISTRY_TRANSCRIPT]),
-                "enrolment_transcript_sha256": sha256(files[ENROLMENT_TRANSCRIPT]),
-            },
-        )
+    if not managed_public:
+        for label, purpose in WITNESSES.items():
+            files[f"{label}-sentinel.transcript.json"] = transcript(
+                purpose,
+                {
+                    **timing,
+                    "engagement_id": request["engagement_id"],
+                    "kind": "opentour.pilot.key-ceremony-sentinel.v1",
+                    "registry_transcript_sha256": sha256(files[REGISTRY_TRANSCRIPT]),
+                    "enrolment_transcript_sha256": sha256(files[ENROLMENT_TRANSCRIPT]),
+                },
+            )
     return files, keys
 
 
@@ -273,6 +276,8 @@ def assembly(action: str, inputs: Path, prepared: Path, signatures: Path) -> dic
         return KEY_ROLES[key], keys[key], read_file(signatures / f"{signature_file}.sig", 80)
 
     if action == "assemble-witness":
+        if "evaluator-primary" not in keys:
+            raise CeremonyError("training_rehearsal_has_no_assessor_enrolment")
         return {
             f"{label}-sentinel.json": envelope(
                 files[f"{label}-sentinel.transcript.json"],
@@ -301,9 +306,9 @@ def main(argv: list[str] | None = None) -> int:
     template = commands.add_parser("template")
     template.add_argument("output", type=Path)
     template.add_argument(
-        "--four-key-public",
+        "--managed-public",
         action="store_true",
-        help="create the scoped public EVE manifest with one PIV key per issuer role",
+        help="create the training-only public EVE manifest with managed root and custodian keys",
     )
     for action in ("prepare", "assemble", "assemble-witness"):
         sub = commands.add_parser(action)
@@ -315,7 +320,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         if args.command == "template":
-            files = {"ceremony.json": blank_manifest(four_key_public=args.four_key_public)}
+            files = {"ceremony.json": blank_manifest(managed_public=args.managed_public)}
         elif args.command == "prepare":
             files, _ = materials(args.inputs)
         else:
