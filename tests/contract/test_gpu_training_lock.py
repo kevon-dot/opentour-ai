@@ -37,6 +37,8 @@ GPU_ONLY_NAMES = {
     "peft",
     "accelerate",
     "safetensors",
+    "xgrammar",
+    "apache-tvm-ffi",
 }
 GPU_ONLY_PREFIXES = ("nvidia-", "cuda-")
 DIRECT_PINS = {
@@ -50,6 +52,8 @@ DIRECT_PINS = {
     "cuda-toolkit": "13.0.3.0",
     "nvidia-cuda-runtime": "13.0.96",
     "nvidia-cudnn-cu13": "9.24.0.43",
+    "xgrammar": "0.2.9",
+    "apache-tvm-ffi": "0.1.16",
 }
 LINUX_X86_64 = "platform_machine == 'x86_64' and sys_platform == 'linux'"
 DIGEST_REF = re.compile(r"^[a-z0-9./_-]+(?::[A-Za-z0-9._-]+)?@sha256:[0-9a-f]{64}$")
@@ -97,6 +101,8 @@ def test_setup_and_control_images_never_reference_the_gpu_project():
     [
         "training/eve_model_pin.py",
         "training/eve_dev_capture.py",
+        "training/eve_capture_grammar.py",
+        "training/eve_capture.ebnf",
         "evaluation/__init__.py",
         "evaluation/eve_capture_contract.py",
     ],
@@ -162,7 +168,15 @@ def test_no_cuda_or_torch_package_in_control_locks(relative):
 def test_is_gpu_only_catches_the_gpu_lock_contents():
     """Adverse control: the denylist must flag the packages that do exist in the GPU lock."""
     flagged = {p["name"] for p in gpu_lock()["package"] if is_gpu_only(p["name"])}
-    assert {"torch", "triton", "bitsandbytes", "cuda-toolkit", "nvidia-cudnn-cu13"} <= flagged
+    assert {
+        "torch",
+        "triton",
+        "bitsandbytes",
+        "cuda-toolkit",
+        "nvidia-cudnn-cu13",
+        "xgrammar",
+        "apache-tvm-ffi",
+    } <= flagged
 
 
 PINNED_PYTHON = "/opt/python/bin/python3.12"

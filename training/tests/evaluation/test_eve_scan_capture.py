@@ -8,6 +8,7 @@ import sys
 from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import replace
+from functools import partial
 from types import SimpleNamespace
 
 import pytest
@@ -203,6 +204,11 @@ def inference(monkeypatch):
         monkeypatch.setattr(module, "COMPANION_SHA256", companion_hashes)
     monkeypatch.setattr(eve, "runtime", lambda: runtime)
     monkeypatch.setattr(eve, "load_model", lambda *_: (Model(), tokenizer))
+    monkeypatch.setattr(
+        capture,
+        "compile_constrained_generator",
+        lambda model, tok: partial(eve.generate, model, tok),
+    )
     return calls
 
 
@@ -228,6 +234,14 @@ def inputs(tmp_path, site):
 def test_paired_cli_handoff_replay_and_private_scoring(
     tmp_path, site, inference, monkeypatch, capsys
 ):
+    compile_generator = capture.compile_constrained_generator
+    compiled = []
+
+    def track_compile(model, tokenizer):
+        compiled.append(True)
+        return compile_generator(model, tokenizer)
+
+    monkeypatch.setattr(capture, "compile_constrained_generator", track_compile)
     source, digest, weights, output = inputs(tmp_path, site)
     monkeypatch.setattr(
         sys,
@@ -250,6 +264,7 @@ def test_paired_cli_handoff_replay_and_private_scoring(
     assert progress == dict(state="captured", capture_digest=receipt["capture_digest"])
     assert output.stat().st_mode & 0o777 == 0o600
     assert len(inference) == 6
+    assert compiled == [True]
     assert request(site)["version"] == receipt["version"] == contract.VERSION
     for base, repair in zip(inference[::2], inference[1::2], strict=True):
         assert base[1] == repair[1]
@@ -261,6 +276,7 @@ def test_paired_cli_handoff_replay_and_private_scoring(
         assert repair[0]["content"] == base[0]["content"] + "\n" + eve.GROUNDING_REPAIR
     assert capture.main() == 0 and json.loads(capsys.readouterr().out) == progress
     assert len(inference) == 6
+    assert compiled == [True]
     for token in (
         "private-development-reference",
         "private-metadata",
@@ -285,36 +301,57 @@ def test_paired_cli_handoff_replay_and_private_scoring(
     assert "dev-0" not in json.dumps(result) and "Passage number" not in json.dumps(result)
 
 
-def test_legacy_manifest_request_and_capture_keep_historical_commitments(tmp_path, site, inference):
-    assert contract.arm_change(capture.BASELINE, 128, version=contract.LEGACY_VERSION) == (
-        "eve-greedy:f2334519f3acd10cca3336d5087ad084e354396cfe754facf51e5f11afcfda32"
-    )
-    assert contract.arm_change(capture.REPAIR, 128, version=contract.LEGACY_VERSION) == (
-        "eve-greedy:9ce29b5dc1c2005fcc568861e17e9411423060c18830a0b3c3486625207cae90"
-    )
+@pytest.mark.parametrize(
+    ("version", "baseline", "repair"),
+    [
+        (
+            contract.LEGACY_VERSION,
+            "f2334519f3acd10cca3336d5087ad084e354396cfe754facf51e5f11afcfda32",
+            "9ce29b5dc1c2005fcc568861e17e9411423060c18830a0b3c3486625207cae90",
+        ),
+        (
+            contract.PROMPT_VERSION,
+            "1750c93074f1e29bf17ba722c2e849dbd9d0ca038edcc762a8c6d7444cf39cec",
+            "06d7decea0b610a6a4667feedfc8d0aae33a14860cd00c07c5ab59f771c0aefc",
+        ),
+    ],
+)
+def test_legacy_manifest_request_and_capture_keep_historical_commitments(
+    tmp_path, site, inference, monkeypatch, version, baseline, repair
+):
+    assert contract.arm_change(capture.BASELINE, 128, version=version) == "eve-greedy:" + baseline
+    assert contract.arm_change(capture.REPAIR, 128, version=version) == "eve-greedy:" + repair
+
+    def reject_constrained_replay(*_args):
+        pytest.fail("A historical capture must use its original decoder")
+
+    monkeypatch.setattr(capture, "compile_constrained_generator", reject_constrained_replay)
     body = deepcopy(dict(site.manifest.body))
     for arm in (capture.BASELINE, capture.REPAIR):
-        body["arms"][arm]["change"] = contract.arm_change(
-            arm, MAXIMUM, version=contract.LEGACY_VERSION
-        )
+        body["arms"][arm]["change"] = contract.arm_change(arm, MAXIMUM, version=version)
     site.manifest = eb.FrozenManifest(body, eb.digest(body))
     req = request(site)
-    assert req["version"] == contract.LEGACY_VERSION
+    assert req["version"] == version
     assert req["arm_config_digests"] == {
         arm: eb.digest(config) for arm, config in body["arms"].items()
     }
     args = inputs(tmp_path, site)
     capture.capture(*args)
     receipt = json.loads(args[-1].read_bytes())
-    assert receipt["version"] == contract.LEGACY_VERSION
-    assert all("Return bare JSON" not in messages[0]["content"] for messages in inference)
+    assert receipt["version"] == version
+    assert len(inference) == 6
+    assert all(
+        ("Return bare JSON" in messages[0]["content"]) == (version == contract.PROMPT_VERSION)
+        for messages in inference
+    )
     assert grade(site, receipt)["verified"] == 3
 
 
-def test_mixed_arm_versions_hold_in_manifest_and_current_request(site):
+@pytest.mark.parametrize("prior_version", [contract.LEGACY_VERSION, contract.PROMPT_VERSION])
+def test_mixed_arm_versions_hold_in_manifest_and_current_request(site, prior_version):
     body = deepcopy(dict(site.manifest.body))
     body["arms"][capture.REPAIR]["change"] = contract.arm_change(
-        capture.REPAIR, MAXIMUM, version=contract.LEGACY_VERSION
+        capture.REPAIR, MAXIMUM, version=prior_version
     )
     mixed = request(site)
     mixed["arm_config_digests"][capture.REPAIR] = eb.digest(body["arms"][capture.REPAIR])

@@ -6,6 +6,8 @@
 !training/src/opentour_training/training/eve_sft.py
 !training/src/opentour_training/training/eve_host.py
 !training/src/opentour_training/training/eve_dev_capture.py
+!training/src/opentour_training/training/eve_capture_grammar.py
+!training/src/opentour_training/training/eve_capture.ebnf
 !training/src/opentour_training/evaluation/__init__.py
 !training/src/opentour_training/evaluation/eve_capture_contract.py
 !services/cell-runtime/src/opentour_cell/pilot/eve_exchange.py

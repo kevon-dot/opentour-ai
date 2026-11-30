@@ -12,6 +12,8 @@ on:
       - 'training/src/opentour_training/training/eve_model_pin.py'
       - 'training/src/opentour_training/training/eve_host.py'
       - 'training/src/opentour_training/training/eve_dev_capture.py'
+      - 'training/src/opentour_training/training/eve_capture_grammar.py'
+      - 'training/src/opentour_training/training/eve_capture.ebnf'
       - 'training/src/opentour_training/evaluation/__init__.py'
       - 'training/src/opentour_training/evaluation/eve_capture_contract.py'
       - 'services/cell-runtime/src/opentour_cell/pilot/eve_scan.py'
@@ -72,6 +74,46 @@ jobs:
           # This disposable hosted runner needs space for both the CUDA layers and their export.
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
           docker buildx bake -f training/gpu/eve-bake.hcl --load eve
+      - name: Fetch the five pinned public EVE tokenizer companions
+        run: |
+          set -euo pipefail
+          PYTHONPATH="$PWD/training/src" python3 - <<'PY'
+          import hashlib
+          import os
+          from pathlib import Path
+          from urllib.parse import urlsplit
+          from urllib.request import HTTPRedirectHandler, build_opener
+
+          from opentour_training.training.eve_model_pin import BASE_REVISION, COMPANION_SHA256
+
+          allowed_hosts = {"huggingface.co", "us.aws.cdn.hf.co"}
+          max_companion_bytes = 18_000_000
+
+          class CompanionRedirects(HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  url = urlsplit(newurl)
+                  if (
+                      url.scheme != "https"
+                      or url.hostname not in allowed_hosts
+                      or url.port not in (None, 443)
+                      or url.username is not None
+                      or url.password is not None
+                  ):
+                      raise ValueError("Unexpected EVE companion download redirect")
+                  return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+          target = Path(os.environ["RUNNER_TEMP"]) / "eve-tokenizer"
+          target.mkdir()
+          repository = f"https://huggingface.co/eve-esa/EVE-Instruct/resolve/{BASE_REVISION}"
+          opener = build_opener(CompanionRedirects())
+          for name, expected in COMPANION_SHA256.items():
+              with opener.open(f"{repository}/{name}", timeout=45) as response:
+                  content = response.read(max_companion_bytes + 1)
+              if len(content) > max_companion_bytes or hashlib.sha256(content).hexdigest() != expected:
+                  raise ValueError(f"EVE companion digest mismatch: {name}")
+              (target / name).write_bytes(content)
+              print(f"Verified EVE companion {name}")
+          PY
       - name: Exercise the offline image and checkpoint a generated model on CPU
         run: |
           set -euo pipefail
@@ -88,6 +130,13 @@ jobs:
           capture_hold=$("${capture_cli[@]}" --request /missing/request.json --request-sha256 "$(printf '%064d' 0)" --model-dir /model --output /tmp/capture.json) || capture_status=$?
           [[ "$capture_status" -eq 2 ]]
           jq -e '. == {"state":"held","reason":"development_capture_unavailable"}' <<<"$capture_hold"
+          docker run "${isolated[@]}" \
+            --mount "type=bind,src=$PWD/training/profiles,dst=/qualification,readonly" \
+            --mount "type=bind,src=$out/cpu,dst=/output" \
+            --mount "type=bind,src=$RUNNER_TEMP/eve-tokenizer,dst=/tokenizer,readonly" \
+            --entrypoint /opt/venv/bin/python "$image" -I -B \
+            /qualification/qualify_eve_capture_grammar_cpu.py \
+            --tokenizer-dir /tokenizer --receipt /output/capture-grammar.json
           docker run "${isolated[@]}" --mount "type=bind,src=$PWD/training/profiles,dst=/qualification,readonly" --mount "type=bind,src=$out/cpu,dst=/output" --entrypoint /opt/venv/bin/python "$image" -I -B -c 'import runpy,sys;sys.path.insert(0,"/qualification");sys.argv=["qualify", "--receipt", "/output/receipt.json"];runpy.run_path("/qualification/qualify_eve_resume_cpu.py",run_name="__main__")'
           docker run "${isolated[@]}" --mount "type=bind,src=$PWD/training/profiles,dst=/qualification,readonly" --mount "type=bind,src=$out/cpu,dst=/output" --entrypoint /opt/venv/bin/python "$image" -I -B -c 'import runpy,sys;sys.path.insert(0,"/qualification");runpy.run_path("/qualification/qualify_eve_worker_cpu.py",run_name="__main__")' --receipt /output/worker.json --image-id "$image"
           sudo chown -R "$(id -u):$(id -g)" "$out/cpu"

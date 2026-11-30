@@ -21,6 +21,7 @@ dependencies = [
   "tokenizers==0.23.3",
   "huggingface-hub==2.4.0",
   "numpy==2.5.5",
+  "xgrammar==0.2.9",
   # CUDA runtime wheels, pinned to exactly what torch 2.14.1 declares for Linux.
   "cuda-toolkit[cublas,cudart,cufft,cufile,cupti,curand,cusolver,cusparse,nvjitlink,nvrtc,nvtx]==13.0.3",
   "nvidia-cudnn-cu13==9.24.0.43",

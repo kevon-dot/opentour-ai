@@ -9,7 +9,10 @@ from typing import Any
 from opentour_training.training import eve_model_pin as pin
 
 LEGACY_VERSION = "opentour.eve.development-capture.v1"
-VERSION = "opentour.eve.development-capture.v2"
+PROMPT_VERSION = "opentour.eve.development-capture.v2"
+VERSION = "opentour.eve.development-capture.v3"
+CAPTURE_DECODER_VERSION = "0.2.9"
+CAPTURE_GRAMMAR_SHA256 = "73db40989597e234c465963c140671d0f26f3f29d4e36c74f0fd8afe7e88abba"
 BASELINE = "baseline"
 REPAIR = "simple_repair"
 _LEGACY_OUTPUT_RULE = (
@@ -21,23 +24,30 @@ OUTPUT_RULE = (
     _LEGACY_OUTPUT_RULE + " Return bare JSON without Markdown, code fences, or surrounding prose. "
     "Write every non-null answer as a quoted JSON string, even if it is a number."
 )
-_OUTPUT_RULES = {LEGACY_VERSION: _LEGACY_OUTPUT_RULE, VERSION: OUTPUT_RULE}
+_OUTPUT_RULES = {
+    LEGACY_VERSION: _LEGACY_OUTPUT_RULE,
+    PROMPT_VERSION: OUTPUT_RULE,
+    VERSION: OUTPUT_RULE,
+}
 
 
 def arm_change(arm: str, max_new_tokens: int, *, version: str = VERSION) -> str:
     """Identify the exact development inference condition for the pre-output freeze."""
     _need(arm in (BASELINE, REPAIR), "capture_arm_invalid")
     _need(version in _OUTPUT_RULES, "capture_version_invalid")
-    return "eve-greedy:" + pin.digest(
-        [
-            version,
-            _OUTPUT_RULES[version],
-            pin.GROUNDING_REPAIR if arm == REPAIR else "",
-            max_new_tokens,
-            "nf4-bfloat16",
-            "system-user-evidence-json",
-        ]
-    )
+    configuration = [
+        version,
+        _OUTPUT_RULES[version],
+        pin.GROUNDING_REPAIR if arm == REPAIR else "",
+        max_new_tokens,
+        "nf4-bfloat16",
+        "system-user-evidence-json",
+    ]
+    if version == VERSION:
+        configuration.extend(
+            ["xgrammar", CAPTURE_DECODER_VERSION, CAPTURE_GRAMMAR_SHA256, "eos-required"]
+        )
+    return "eve-greedy:" + pin.digest(configuration)
 
 
 def arm_version(baseline_change: str, repair_change: str, max_new_tokens: int) -> str | None:
@@ -85,7 +95,7 @@ def check_request(request: Any) -> None:
         "capture_request_invalid",
     )
     _need(
-        request["version"] in (LEGACY_VERSION, VERSION)
+        request["version"] in (LEGACY_VERSION, PROMPT_VERSION, VERSION)
         and request["base_revision"] == pin.BASE_REVISION,
         "capture_base_revision_mismatch",
     )
@@ -114,13 +124,15 @@ def check_request(request: Any) -> None:
         type(request["max_new_tokens"]) is int and 1 <= request["max_new_tokens"] <= 256,
         "capture_token_limit_invalid",
     )
-    if request["version"] == VERSION:
+    if request["version"] != LEGACY_VERSION:
         # All these fields are ASCII, so the pin's canonical digest matches the manifest's.
         expected = {
             arm: "sha256:"
             + pin.digest(
                 {
-                    "change": arm_change(arm, request["max_new_tokens"], version=VERSION),
+                    "change": arm_change(
+                        arm, request["max_new_tokens"], version=request["version"]
+                    ),
                     "served_revision": request["base_revision"],
                     "source_snapshot_id": scan["source_revision"],
                     "retrieval_settings_id": request["retrieval_settings_id"],

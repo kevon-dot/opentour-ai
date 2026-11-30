@@ -29,6 +29,7 @@ from opentour_training.evaluation.eve_capture_contract import VERSION as VERSION
 from opentour_training.evaluation.eve_capture_contract import arm_change as arm_change
 from opentour_training.evaluation.eve_capture_contract import parse_output as parse_output
 from opentour_training.training import eve_sft as eve
+from opentour_training.training.eve_capture_grammar import compile_constrained_generator
 
 
 def _read_private(path: Path, limit: int) -> bytes:
@@ -115,6 +116,9 @@ def capture(request_path: Path, expected: str, model_dir: Path, output: Path) ->
     _publish(marker, intent)
     model, tokenizer = eve.load_model(torch, model_dir)
     model.eval()
+    constrained = (
+        compile_constrained_generator(model, tokenizer) if request["version"] == VERSION else None
+    )
     device = model.get_input_embeddings().weight.device
     events = []
     with torch.inference_mode():
@@ -127,7 +131,11 @@ def capture(request_path: Path, expected: str, model_dir: Path, output: Path) ->
                     encoded and len(encoded) + maximum <= eve.MAX_TOKENS, "capture_context_too_long"
                 )
                 ids = torch.tensor([encoded], dtype=torch.long, device=device)
-                raw = eve.generate(model, tokenizer, ids, maximum)
+                raw = (
+                    constrained(ids, maximum)
+                    if constrained is not None
+                    else eve.generate(model, tokenizer, ids, maximum)
+                )
                 events.append(
                     {
                         "case_id": case["case_id"],
