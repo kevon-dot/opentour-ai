@@ -62,7 +62,8 @@ jobs:
       github.repository == 'kevon-dot/opentour-ai' &&
       (github.ref == 'refs/heads/main' ||
       github.ref == 'refs/heads/codex/ope-563-installed-eve-controls' ||
-      (github.ref == 'refs/heads/codex/ope-562-constrained-prefit' &&
+      ((github.ref == 'refs/heads/codex/ope-562-constrained-prefit' ||
+      github.ref == 'refs/heads/codex/ope-562-cuda-mask-publication') &&
       github.event_name == 'push' && github.event.created == true &&
       github.run_attempt == '1'))
     runs-on: ubuntu-24.04
