@@ -180,6 +180,15 @@ def test_reproducible_kit_runs_isolated_data_mcp_and_slack_entrypoints(tmp_path,
     assert b"usage" in run("slack", "--help").lower()
     assert b"--unresolved-receipts" in run("slack", "--help")
     assert b"withdraw" in run("custody", "--help").lower()
+    for command, required in (
+        ("eve-benchmark-manifest", b"--review-sha256"),
+        ("eve-fit-inputs", b"--manifest-digest"),
+    ):
+        assert required in run(command, "--help")
+        held = subprocess.run([*executable, command], cwd=target, env={}, capture_output=True)
+        assert held.returncode == 2
+        assert json.loads(held.stdout) == {"state": "held"}
+        assert held.stderr == b""
     private_register_options = (b"--register", b"--authority", b"--submission")
     for command in ("qualification", "cohort-lease"):
         help_output = run(command, "--help")

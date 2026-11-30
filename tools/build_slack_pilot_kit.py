@@ -37,6 +37,7 @@ PREFIT_MODULES = (
     "opentour_training/evaluation/eve_benchmark.py",
     "opentour_training/evaluation/eve_capture_contract.py",
     "opentour_training/evaluation/eve_capture_custodian.py",
+    "opentour_training/evaluation/eve_manifest_custodian.py",
     "opentour_training/evaluation/eve_public_residual.py",
     "opentour_training/evaluation/eve_scan_capture.py",
     "opentour_training/training/__init__.py",
@@ -56,6 +57,7 @@ MODULES = (
     "opentour_cell/pilot/cycle_worker.py",
     "opentour_cell/pilot/eve_authority.py",
     "opentour_cell/pilot/eve_exchange.py",
+    "opentour_cell/pilot/eve_fit_inputs_entry.py",
     "opentour_cell/pilot/eve_public_admission.py",
     "opentour_cell/pilot/eve_public_source.py",
     "opentour_cell/pilot/eve_reservation_entry.py",
@@ -264,6 +266,8 @@ COMMANDS = {
     "bundle": ("repair_bundle", "main"),
     "mcp-intake": ("intake_local", "main"),
     "learning-runs": ("learning_runs", "main"),
+    "eve-benchmark-manifest": ("opentour_training.evaluation.eve_manifest_custodian", "main"),
+    "eve-fit-inputs": ("eve_fit_inputs_entry", "main"),
     "eve-reservation": ("eve_reservation_entry", "main"),
     "live-reader": ("live_reader", "main"),
     "historical-worker": ("historical_worker", "main"),
@@ -296,7 +300,9 @@ if command is None:
     raise SystemExit(2)
 sys.argv = [sys.argv[0] + " " + sys.argv[1], *sys.argv[2:]]
 module, entry = command
-raise SystemExit(getattr(importlib.import_module("opentour_cell.pilot." + module), entry)())
+if "." not in module:
+    module = "opentour_cell.pilot." + module
+raise SystemExit(getattr(importlib.import_module(module), entry)())
 """
 
 
