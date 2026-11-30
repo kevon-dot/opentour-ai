@@ -13,7 +13,7 @@ on:
       - 'training/src/opentour_training/training/eve_host.py'
       - 'training/src/opentour_training/training/eve_dev_capture.py'
       - 'training/src/opentour_training/training/eve_capture_grammar.py'
-      - 'training/src/opentour_training/training/eve_capture.ebnf'
+      - 'training/src/opentour_training/training/eve_capture.ebnf.txt'
       - 'training/src/opentour_training/evaluation/__init__.py'
       - 'training/src/opentour_training/evaluation/eve_capture_contract.py'
       - 'services/cell-runtime/src/opentour_cell/pilot/eve_scan.py'
@@ -58,7 +58,13 @@ jobs:
 
   package:
     needs: worker
-    if: github.repository == 'kevon-dot/opentour-ai' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/codex/ope-563-installed-eve-controls')
+    if: >-
+      github.repository == 'kevon-dot/opentour-ai' &&
+      (github.ref == 'refs/heads/main' ||
+      github.ref == 'refs/heads/codex/ope-563-installed-eve-controls' ||
+      (github.ref == 'refs/heads/codex/ope-562-constrained-prefit' &&
+      github.event_name == 'push' && github.event.created == true &&
+      github.run_attempt == '1'))
     runs-on: ubuntu-24.04
     permissions:
       contents: read

@@ -129,7 +129,7 @@ def verify(tokenizer_dir: Path | None = None) -> dict:
     synthetic_observations = verify_observations(
         FixtureModel(fixture_tokenizer()), torch.tensor([[0]], dtype=torch.long)
     )
-    grammar = Path(eve_capture_grammar.__file__).with_name("eve_capture.ebnf")
+    grammar = Path(eve_capture_grammar.__file__).with_name("eve_capture.ebnf.txt")
     receipt = {
         "kind": "generated_cpu_component",
         "state": "passed",

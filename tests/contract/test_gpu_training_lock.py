@@ -102,7 +102,7 @@ def test_setup_and_control_images_never_reference_the_gpu_project():
         "training/eve_model_pin.py",
         "training/eve_dev_capture.py",
         "training/eve_capture_grammar.py",
-        "training/eve_capture.ebnf",
+        "training/eve_capture.ebnf.txt",
         "evaluation/__init__.py",
         "evaluation/eve_capture_contract.py",
     ],

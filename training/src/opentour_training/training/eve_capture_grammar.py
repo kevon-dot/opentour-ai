@@ -30,7 +30,7 @@ def compile_constrained_generator(model: Any, tokenizer: Any) -> Callable[[Any, 
         "capture_grammar_tokenizer_or_head_changed",
     )
 
-    grammar = Path(__file__).with_name("eve_capture.ebnf").read_bytes()
+    grammar = Path(__file__).with_name("eve_capture.ebnf.txt").read_bytes()
     _need(
         hashlib.sha256(grammar).hexdigest() == CAPTURE_GRAMMAR_SHA256,
         "capture_grammar_digest_changed",
