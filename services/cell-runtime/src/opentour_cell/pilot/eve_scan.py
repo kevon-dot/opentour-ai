@@ -38,6 +38,66 @@ def _need(value: object) -> None:
         raise ValueError("eve_scan_unavailable")
 
 
+def read_discovery_scope(
+    directory: Path, organization: str, workspace: str, channel: str
+) -> dict[str, Any]:
+    """Read the signed scope without creating watcher state."""
+    from opentour_cell.pilot import signed_records as sr
+
+    verifier = sr.PilotVerifier(
+        _read(directory / "pilot-issuer-registry.json", sr.MAX_CONFIG_BYTES)
+    )
+    raw = verifier.verify(_read(directory / DISCOVERY_FILE, 32768), sr.GRANT_PURPOSE)
+    _need(
+        set(raw)
+        == {
+            "profile_version",
+            "kind",
+            "tenant",
+            "engagement_id",
+            "workspace",
+            "channel",
+            "reviewer",
+            "workflow",
+            "mandate_id",
+            "connection_revision",
+            "issued_at",
+            "not_after",
+        }
+    )
+    _need(
+        raw["profile_version"] == "1.0"
+        and raw["kind"] == "eve_source_discovery"
+        and raw["tenant"] == organization
+        and raw["workspace"] == workspace
+        and raw["channel"] == channel
+    )
+    for key in (
+        "tenant",
+        "engagement_id",
+        "workspace",
+        "channel",
+        "reviewer",
+        "workflow",
+        "mandate_id",
+    ):
+        _need(
+            isinstance(raw[key], str)
+            and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,159}", str(raw[key]))
+        )
+    _need(
+        isinstance(raw["connection_revision"], str)
+        and _HEX.fullmatch(str(raw["connection_revision"]))
+    )
+    start, end = (datetime.fromisoformat(str(raw[k])) for k in ("issued_at", "not_after"))
+    _need(
+        start.utcoffset() is not None
+        and end.utcoffset() is not None
+        and start.timestamp() <= time.time() < end.timestamp()
+    )
+    return dict(raw)
+
+
 class EveScanService:
     def __init__(
         self,
@@ -99,60 +159,7 @@ class EveScanService:
             yield db
 
     def signed(self) -> dict[str, Any]:
-        from opentour_cell.pilot import signed_records as sr
-
-        verifier = sr.PilotVerifier(
-            _read(self.directory / "pilot-issuer-registry.json", sr.MAX_CONFIG_BYTES)
-        )
-        raw = verifier.verify(_read(self.directory / DISCOVERY_FILE, 32768), sr.GRANT_PURPOSE)
-        _need(
-            set(raw)
-            == {
-                "profile_version",
-                "kind",
-                "tenant",
-                "engagement_id",
-                "workspace",
-                "channel",
-                "reviewer",
-                "workflow",
-                "mandate_id",
-                "connection_revision",
-                "issued_at",
-                "not_after",
-            }
-        )
-        _need(
-            raw["profile_version"] == "1.0"
-            and raw["kind"] == "eve_source_discovery"
-            and raw["tenant"] == self.organization
-            and raw["workspace"] == self.workspace
-            and raw["channel"] == self.channel
-        )
-        for key in (
-            "tenant",
-            "engagement_id",
-            "workspace",
-            "channel",
-            "reviewer",
-            "workflow",
-            "mandate_id",
-        ):
-            _need(
-                isinstance(raw[key], str)
-                and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,159}", str(raw[key]))
-            )
-        _need(
-            isinstance(raw["connection_revision"], str)
-            and _HEX.fullmatch(str(raw["connection_revision"]))
-        )
-        start, end = (datetime.fromisoformat(str(raw[k])) for k in ("issued_at", "not_after"))
-        _need(
-            start.utcoffset() is not None
-            and end.utcoffset() is not None
-            and start.timestamp() <= time.time() < end.timestamp()
-        )
-        return dict(raw)
+        return read_discovery_scope(self.directory, self.organization, self.workspace, self.channel)
 
     @contextmanager
     def current(self, actor: str, *, write: bool) -> Iterator[dict[str, Any]]:
@@ -503,6 +510,8 @@ def discover_sources(
         raise
     source_revision = str(acquired["snapshot_revision"])
     if grant["engagement_id"] == PUBLIC_EVE_ENGAGEMENT:
+        from opentour_cell.pilot.live_authority import public_eve_source_guard
+
         run_id = admission["run_id"]
         location = directory / "workplace-snapshots" / source_revision
         _need(
@@ -514,9 +523,18 @@ def discover_sources(
             and acquired["trace_path"] == str(location / "trace.jsonl")
             and acquired["correction_path"] == str(location / "correction.jsonl")
         )
-        repair_workflow._record(
-            _handoff_path(directory, grant, source_revision), {"run_id": run_id}
-        )
+        with (
+            store.engagement_guard(engagement_id=PUBLIC_EVE_ENGAGEMENT),
+            public_eve_source_guard(
+                directory,
+                organization,
+                grant["workflow"],
+                connection_revision=grant["connection_revision"],
+            ),
+        ):
+            repair_workflow._record(
+                _handoff_path(directory, grant, source_revision), {"run_id": run_id}
+            )
     return source_revision
 
 

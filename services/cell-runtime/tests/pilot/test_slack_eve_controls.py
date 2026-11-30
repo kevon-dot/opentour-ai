@@ -4,9 +4,12 @@ import sys
 from copy import deepcopy
 from dataclasses import replace
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
-from opentour_cell.pilot import slack_adapter, slack_views
+from opentour_cell.pilot import eve_learning_service, slack_adapter, slack_views, training
+from opentour_cell.pilot.eve_learning_service import EveLearningService
+from opentour_cell.pilot.intake_mcp import IntakeError
 from opentour_cell.pilot.slack_adapter import Refused
 from opentour_cell.pilot.slack_learning import LearningPlan, LearningStatus
 from test_app_home import click
@@ -203,6 +206,74 @@ def test_private_card_rejects_stale_forged_and_revoked_controls(installed):
     assert [op for op, _ in calls] == ["post", "update", "update"]
     assert "Progress is stale" in content(calls[-1][1]) and not buttons(calls[-1][1])
     assert worker.requests == []
+
+
+def test_retired_source_updates_only_confirmed_card_and_stops_existing_run(installed, monkeypatch):
+    h, worker, calls = installed
+    regular = h.app._current_learning_card(h.app.settings())
+    assert regular is not None
+    h.config["live_workflow_ref"] = regular.plan.scope.workflow
+    h.save()
+    h.app.sync_learning_card()
+    original = calls[-1][1]
+    old_pause = press_payload(original, "ot_learning_pause")
+    old_stop = press_payload(original, "ot_learning_stop")
+
+    class Retired(EveLearningService):
+        def __init__(self):
+            self.projection = replace(
+                worker.receipt, can_pause=False, completed_steps=None, active_seconds=None
+            )
+            self.stop_retired = Mock(side_effect=self.stopped)
+
+        def retired_status(self, actor, workflow, client):
+            assert (actor, workflow, client) == (OTHER, regular.plan.scope.workflow, APP)
+            return regular.plan, self.projection
+
+        def stopped(self, scope, run, revision, key, client):
+            assert (scope, run, revision, client) == (
+                regular.plan.scope,
+                self.projection.run_ref,
+                self.projection.revision,
+                APP,
+            )
+            assert key.startswith("learning_control_")
+            self.projection = replace(
+                self.projection, state="stopping", can_stop=False, revision="receipt-2"
+            )
+
+    def revoked(*args):
+        raise IntakeError("engagement_epoch_hold")
+
+    monkeypatch.setattr(training, "PUBLIC_EVE_ENGAGEMENT", h.store.engagement_id)
+    monkeypatch.setattr(h.app, "_learning_plan", revoked)
+    retired = Retired()
+    h.app.learning_service = retired
+    h.send("interactive", old_pause)
+    h.app.sync_learning_card()
+    current = calls[-1][1]
+    assert [op for op, _ in calls] == ["post", "update"]
+    assert current["ts"] == "101.101" and set(buttons(current)) == {"ot_learning_stop"}
+    assert content(current) == "Learning run · run-generated\nRunning"
+    h.slack.members.remove(OTHER)
+    h.send("interactive", old_stop)
+    h.slack.members.append(OTHER)
+    forged = deepcopy(old_stop)
+    forged["message"]["thread_ts"] = "300.001"
+    h.send("interactive", forged)
+    retired.stop_retired.assert_not_called()
+    h.send("interactive", old_stop)
+    h.send("interactive", old_stop)
+    assert retired.stop_retired.call_count == 1
+    retired.projection = replace(retired.projection, state="stopped", revision="receipt-3")
+    h.app.sync_learning_card()
+    assert content(calls[-1][1]) == "Learning run · run-generated\nStopped"
+    assert not buttons(calls[-1][1])
+    assert [op for op, _ in calls] == ["post", "update", "update"]
+    with h.app.journal.db() as db:
+        db.execute("DELETE FROM learning_cards")
+    h.app.sync_learning_card()
+    assert len(calls) == 3
 
 
 @pytest.mark.parametrize("revoked", ["reviewer", "membership", "service", "plan"])
@@ -410,11 +481,7 @@ def test_installed_socket_startup_opens_bound_service_and_publishes(installed, m
         opened.append((directory, organization, workspace, channel))
         return worker
 
-    monkeypatch.setitem(
-        sys.modules,
-        "opentour_cell.pilot.eve_learning_service",
-        SimpleNamespace(open_eve_learning_service=open_service),
-    )
+    monkeypatch.setattr(eve_learning_service, "open_eve_learning_service", open_service)
     monkeypatch.setattr(
         h.slack, "auth_test", lambda: {"team_id": TEAM, "bot_id": "BGENERATED"}, raising=False
     )

@@ -701,7 +701,15 @@ class EngagementLedger:
 
     # -- source rows ---------------------------------------------------------------------
 
-    def live_gate(self, org: str, epoch: str, resource: str, lease_ref: str) -> int:
+    def live_gate(
+        self,
+        org: str,
+        epoch: str,
+        resource: str,
+        lease_ref: str,
+        *,
+        authority_digest: str | None = None,
+    ) -> int:
         """Return the recorded checkpoint for an active epoch bound to this lease and resource.
 
         Anything else is a hold; no source row may be admitted without it.
@@ -720,6 +728,8 @@ class EngagementLedger:
                 raise EngagementHold("engagement_not_active")
             if resource not in json.loads(row["resource"]) or row["lease_ref"] != lease_ref:
                 raise EngagementHold("lease_or_resource_mismatch")
+            if authority_digest is not None and row["authority_digest"] != authority_digest:
+                raise EngagementHold("engagement_authority_changed")
             return int(row["checkpoint"])
 
     def known_prior_epoch(self, org: str, epoch: str) -> bool:

@@ -73,6 +73,17 @@ if TYPE_CHECKING:
     )
 
 Json = dict[str, Any]
+
+
+@dataclass(frozen=True)
+class _LearningCard:
+    plan: LearningPlan
+    receipt: LearningStatus | None
+    key: str
+    pin: str
+    retired: bool = False
+
+
 SESSION_SECONDS = 900
 RESULT_PAGE_SIZE = 12
 WORKFLOW_PAGE_SIZE = 6
@@ -5538,12 +5549,68 @@ class Workbench:
         self.learning_changed.set()
         return result
 
-    def _current_learning_card(
-        self, cfg: Settings
-    ) -> tuple[LearningPlan, LearningStatus | None, str, str] | None:
+    def _learning_card_key(self, plan: LearningPlan, run: str) -> str:
+        return self.journal.opaque(
+            "learning_card",
+            [
+                plan.scope.engagement,
+                plan.scope.workflow,
+                plan.scope.dataset,
+                plan.scope.dataset_revision,
+                run,
+            ],
+        )
+
+    def _retired_learning_card(self, cfg: Settings) -> _LearningCard | None:
+        from opentour_cell.pilot.training import PUBLIC_EVE_ENGAGEMENT
+
+        if (
+            not cfg.learning_thread_ts
+            or not cfg.live_workflow_ref
+            or self.store.engagement_id != PUBLIC_EVE_ENGAGEMENT
+        ):
+            return None
+        from opentour_cell.pilot.eve_learning_service import EveLearningService
+
+        service = self.learning_service
+        if not isinstance(service, EveLearningService):
+            return None
+        bound = service.retired_status(cfg.reviewer, cfg.live_workflow_ref, cfg.app)
+        if bound is None:
+            return None
+        plan, receipt = bound
+        receipt.validate()
+        _check(
+            self._can_control_learning(cfg, plan)
+            and plan.scope.organization == cfg.organization
+            and plan.scope.workspace == cfg.team
+            and plan.scope.workflow == cfg.live_workflow_ref
+            and plan.current_run == receipt.run_ref
+            and not plan.can_improve
+            and not plan.can_benchmark
+            and receipt.revision
+            and set(receipt.controls()) <= {"stop"}
+        )
+        key = self._learning_card_key(plan, receipt.run_ref)
+        with self.journal.db() as db:
+            self.journal.active(db)
+            confirmed = db.execute(
+                "SELECT 1 FROM learning_cards WHERE id=? AND ts IS NOT NULL AND thread=?",
+                (key, cfg.learning_thread_ts),
+            ).fetchone()
+        if not confirmed:
+            return None
+        return _LearningCard(
+            plan, receipt, key, self._learning_run_pin(plan, receipt), retired=True
+        )
+
+    def _current_learning_card(self, cfg: Settings) -> _LearningCard | None:
         service = self.learning_service
         if service is None or not cfg.channel_aggregates:
             return None
+        retired = self._retired_learning_card(cfg)
+        if retired is not None:
+            return retired
         workflow = self._live_workflow(cfg, cfg.reviewer)
         bound = self._learning_plan(cfg.reviewer, workflow)
         if not bound:
@@ -5564,17 +5631,7 @@ class Workbench:
             run = plan.proposed_run_ref
         else:
             return None
-        key = self.journal.opaque(
-            "learning_card",
-            [
-                plan.scope.engagement,
-                workflow,
-                plan.scope.dataset,
-                plan.scope.dataset_revision,
-                run,
-            ],
-        )
-        return plan, receipt, key, pin
+        return _LearningCard(plan, receipt, self._learning_card_key(plan, run), pin)
 
     def sync_learning_card(self) -> None:
         """Publish a single card per bound run. A lost initial reply holds the send claim."""
@@ -5666,15 +5723,24 @@ class Workbench:
         except Exception:
             self._redact_learning_cards(cfg)
             return
-        self._redact_learning_cards(cfg, projection[2] if projection else "")
+        self._redact_learning_cards(cfg, projection.key if projection else "")
         if not projection:
             return
-        plan, receipt, key, pin = projection
+        plan, receipt, key, pin = (
+            projection.plan,
+            projection.receipt,
+            projection.key,
+            projection.pin,
+        )
         blocks = (
             self.views.learning_progress_blocks(receipt, pin)
             if receipt
             else self.views.learning_proposal_blocks(plan, pin)
         )
+        if projection.retired:
+            # Retain the current card and existing Stop button with neutral status only.
+            blocks[1]["text"]["text"] = blocks[1]["text"]["text"].split(" · ", 1)[0]
+            blocks = blocks[:2] + [block for block in blocks[2:] if block["type"] == "actions"]
         rendered = self.journal.opaque("learning_render", blocks)
         with self.journal.db() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -5689,8 +5755,11 @@ class Workbench:
         # Reauthorize disclosure after layout. The measured values describe the observation above.
         try:
             self.private_channel(cfg, cfg.reviewer)
-            current = self._learning_plan(cfg.reviewer, plan.scope.workflow)
-            _check(self.settings() == cfg and current and current[0] == plan)
+            if projection.retired:
+                _check(self.settings() == cfg and self._retired_learning_card(cfg) == projection)
+            else:
+                current = self._learning_plan(cfg.reviewer, plan.scope.workflow)
+                _check(self.settings() == cfg and current and current[0] == plan)
         except Exception:
             self._redact_learning_cards(cfg)
             raise
@@ -5774,7 +5843,7 @@ class Workbench:
         current = self._current_learning_card(cfg)
         _check(current)
         assert current is not None
-        plan, receipt, key, pin = current
+        plan, receipt, key, pin = current.plan, current.receipt, current.key, current.pin
         _check(action["value"] == pin)
         with self.journal.db() as db:
             self.journal.active(db)
@@ -5787,7 +5856,25 @@ class Workbench:
                 and row["thread"] == cfg.learning_thread_ts
                 and row["rendered"] not in {None, "redacted", "redaction_pending"}
             )
-        if receipt is None:
+        if current.retired:
+            from opentour_cell.pilot.eve_learning_service import EveLearningService
+
+            service = self.learning_service
+            _check(
+                action["action_id"] == "ot_learning_stop"
+                and receipt is not None
+                and "stop" in receipt.controls()
+                and isinstance(service, EveLearningService)
+            )
+            assert receipt is not None and isinstance(service, EveLearningService)
+            self.private_channel(cfg, actor)
+            _check(self.settings() == cfg)
+            control_key = self.journal.opaque("learning_control", [pin, "stop"])
+            service.stop_retired(
+                plan.scope, receipt.run_ref, receipt.revision, control_key, cfg.app
+            )
+            self.learning_changed.set()
+        elif receipt is None:
             _check(action["action_id"] == "ot_learning_improve" and plan.proposed_run_ref)
             displayed = self.views.learning_proposal_blocks(plan, pin)
             _check(row["rendered"] == self.journal.opaque("learning_render", displayed))

@@ -57,6 +57,7 @@ MODULES = (
     "opentour_cell/pilot/eve_authority.py",
     "opentour_cell/pilot/eve_exchange.py",
     "opentour_cell/pilot/eve_public_admission.py",
+    "opentour_cell/pilot/eve_public_source.py",
     "opentour_cell/pilot/eve_reservation_entry.py",
     "opentour_cell/pilot/eve_scan.py",
     "opentour_cell/pilot/eve_task.py",

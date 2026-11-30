@@ -7,7 +7,7 @@ import re
 import sqlite3
 import time
 from collections.abc import Callable
-from contextlib import nullcontext
+from contextlib import AbstractContextManager, ExitStack, nullcontext
 from dataclasses import asdict, replace
 
 from opentour_cell.pilot import fit_dispatch as fd
@@ -52,8 +52,14 @@ def require_current_public_eve_budget(db: sqlite3.Connection, scope: str) -> Non
 
 
 class MandateFitLedger:
-    def __init__(self, mandates: LearningMandates) -> None:
+    def __init__(
+        self,
+        mandates: LearningMandates,
+        *,
+        reserve_guard: Callable[[fd.Json], AbstractContextManager[None]] | None = None,
+    ) -> None:
         self.mandates = mandates
+        self._reserve_guard = reserve_guard
         with mandates._db() as db:
             for statement in (
                 """CREATE TABLE IF NOT EXISTS dispatch_fits(
@@ -157,7 +163,11 @@ class MandateFitLedger:
         key = record["execution_id"]
         if (record["tenant"], record["engagement"]) != (m.organization, m.engagement):
             raise fd.DispatchError("budget_scope_mismatch")
-        with m._authorized_db() as db:
+        # Acquire any effect fence after entering the native writer. Keep the fence
+        # held while that writer commits or rolls back.
+        with ExitStack() as effect, m._authorized_db() as db:
+            if self._reserve_guard is not None:
+                effect.enter_context(self._reserve_guard(record))
             row, spec = m._mandate(db, record["mandate_id"])
             m._active(row, spec, record["actor"])
             scope = "budget-" + digest([m.scope, m._lineage_root(db, row["id"])])[:40]

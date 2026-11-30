@@ -7,6 +7,9 @@ import json
 import math
 import re
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -21,7 +24,7 @@ from opentour_cell.pilot.slack_learning import (
 )
 
 if TYPE_CHECKING:
-    from opentour_cell.pilot.eve_authority import EveAuthority
+    from opentour_cell.pilot.eve_authority import EveAuthority, Grant
     from opentour_cell.pilot.eve_exchange import Exchange
 
 _ACTIVE = {"queued", "running", "pausing", "paused", "resuming", "stopping", "held"}
@@ -103,6 +106,7 @@ class EveLearningService:
         approval_revision: str,
         *,
         receipt: LearningStatus | None = None,
+        client: str | None = None,
     ) -> None:
         from opentour_cell.pilot.receipt_recovery import _JournalSnapshot, _open_db
 
@@ -118,6 +122,7 @@ class EveLearningService:
                 isinstance(binding, list)
                 and len(binding) == 5
                 and binding[:2] == [scope.organization, scope.workspace]
+                and (client is None or binding[2] == client)
                 and binding[3:] == [self.channel, str(self.directory)]
             )
             journal = _JournalSnapshot(db, path, row[0])
@@ -138,6 +143,113 @@ class EveLearningService:
     def verify_start(self, scope: LearningScope, plan_ref: str, key: str, revision: str) -> None:
         self._verify_decision(scope, plan_ref, "evaluate_and_improve", key, revision)
 
+    def _plan(
+        self, scope: LearningScope, grant: Grant, receipt: LearningStatus | None, *, reviewer: bool
+    ) -> LearningPlan:
+        proposed = reviewer and receipt is None
+        return LearningPlan(
+            scope=scope,
+            plan_ref=grant.plan_ref,
+            model_route="eve-24b-qlora",
+            benchmark_ref=grant.benchmark_ref,
+            mandate_ref=grant.reservation_ref,
+            max_fits=1,
+            spend_cap_cents=grant.max_cents,
+            schedule="off",
+            can_benchmark=False,
+            can_improve=proposed,
+            current_run=receipt.run_ref if receipt is not None else None,
+            approval_revision=digest(grant.spec),
+            proposed_run_ref=self.authority.proposed_run(grant) if proposed else None,
+        )
+
+    @contextmanager
+    def _retired_run(
+        self, scope: LearningScope, client: str, *, write: bool
+    ) -> Iterator[tuple[Grant, LearningStatus]]:
+        from opentour_cell.pilot.engagement_epochs import EngagementLedger
+        from opentour_cell.pilot.eve_authority import (
+            PUBLIC_EVE_ENGAGEMENT,
+            PUBLIC_EVE_MANDATE,
+            SELECTION_FILE,
+        )
+        from opentour_cell.pilot.eve_exchange import run_ref
+        from opentour_cell.pilot.learning_runs import LearningSelection
+
+        _require(scope.engagement == PUBLIC_EVE_ENGAGEMENT)
+        with self.authority.current(scope, write=write) as grant:
+            _require(
+                grant.spec["mandate_id"] == PUBLIC_EVE_MANDATE
+                and LearningSelection.read(self.directory / SELECTION_FILE).client == client
+                and EngagementLedger(self.directory, existing_only=True).known_prior_epoch(
+                    scope.organization, scope.engagement
+                )
+            )
+            row = self.exchange.get(grant.reservation_ref)
+            _require(row is not None)
+            assert row is not None
+            job = run_ref(grant.reservation_ref, grant.spec)
+            _, entry = self.authority._reservation(grant, read_only=True)
+            _require(
+                row["run_ref"] == job == entry.execution.job_ref
+                and entry.execution.submissions == 1
+                and row["approver"] == scope.actor == grant.reviewer
+                and row["spec"] == grant.spec
+            )
+            self._verify_decision(
+                scope,
+                grant.plan_ref,
+                "evaluate_and_improve",
+                row["approval_key"],
+                digest(grant.spec),
+                client=client,
+            )
+            yield grant, _status(row, grant.reservation_ref, grant.spec, reviewer=grant.can_control)
+
+    def retired_status(
+        self, actor: str, workflow: str, client: str
+    ) -> tuple[LearningPlan, LearningStatus] | None:
+        """Project an already-admitted run for its existing private card after source retirement."""
+        from opentour_cell.pilot.eve_authority import scope_from
+
+        try:
+            scope = scope_from(self.authority._grant(read_only=True).spec)
+            _require(scope.actor == actor and scope.workflow == workflow)
+            with self._retired_run(scope, client, write=False) as (grant, receipt):
+                return self._plan(scope, grant, receipt, reviewer=False), replace(
+                    receipt,
+                    completed_steps=None,
+                    total_steps=None,
+                    checkpoint_step=None,
+                    active_seconds=None,
+                    can_pause=False,
+                    can_resume=False,
+                )
+        except Exception:
+            return None
+
+    def stop_retired(
+        self, scope: LearningScope, run: str, revision: str, key: str, client: str
+    ) -> None:
+        """Request Stop only, while the original admitted run still accepts a control."""
+        with self._retired_run(scope, client, write=True) as (grant, receipt):
+            _require(
+                receipt.run_ref == run
+                and receipt.revision == revision
+                and "stop" in receipt.controls()
+            )
+            self._verify_decision(
+                scope,
+                grant.plan_ref,
+                "stop",
+                key,
+                digest(grant.spec),
+                receipt=receipt,
+                client=client,
+            )
+            result = self.exchange.control(grant.reservation_ref, "stop", revision, key)
+            _require(result["run_ref"] == run)
+
     def plan(self, scope: LearningScope) -> LearningPlan | None:
         try:
             with self.authority.current(scope, write=False) as grant:
@@ -151,23 +263,7 @@ class EveLearningService:
                     if row is not None
                     else None
                 )
-                return LearningPlan(
-                    scope=scope,
-                    plan_ref=grant.plan_ref,
-                    model_route="eve-24b-qlora",
-                    benchmark_ref=grant.benchmark_ref,
-                    mandate_ref=grant.reservation_ref,
-                    max_fits=1,
-                    spend_cap_cents=grant.max_cents,
-                    schedule="off",
-                    can_benchmark=False,
-                    can_improve=reviewer and receipt is None,
-                    current_run=receipt.run_ref if receipt is not None else None,
-                    approval_revision=digest(grant.spec),
-                    proposed_run_ref=(
-                        self.authority.proposed_run(grant) if reviewer and receipt is None else None
-                    ),
-                )
+                return self._plan(scope, grant, receipt, reviewer=reviewer)
         except Exception:
             # An unreadable, refused or unverified local enrollment has no disclosable plan.
             return None
@@ -189,10 +285,11 @@ class EveLearningService:
             if row is not None:
                 _status(row, grant.reservation_ref, grant.spec, reviewer=True)
             # A prior ledger claim can survive an interruption before the exchange commits.
-            self.authority.claim(grant, pending_admission=row is None)
-            row = self.exchange.admit(
-                grant.reservation_ref, grant.spec, actor=scope.actor, decision_key=key
-            )
+            with self.authority.source_effect(grant, required=row is None):
+                self.authority.claim(grant, pending_admission=row is None)
+                row = self.exchange.admit(
+                    grant.reservation_ref, grant.spec, actor=scope.actor, decision_key=key
+                )
             return _status(row, grant.reservation_ref, grant.spec, reviewer=True)
 
     def status(self, scope: LearningScope, run_ref: str) -> LearningStatus:
@@ -226,7 +323,8 @@ class EveLearningService:
             self._verify_decision(
                 scope, grant.plan_ref, action, key, digest(grant.spec), receipt=receipt
             )
-            row = self.exchange.control(grant.reservation_ref, action, revision, key)
+            with self.authority.source_effect(grant, required=action == "resume"):
+                row = self.exchange.control(grant.reservation_ref, action, revision, key)
             result = _status(row, grant.reservation_ref, grant.spec, reviewer=True)
             _require(result.run_ref == run_ref)
             return result

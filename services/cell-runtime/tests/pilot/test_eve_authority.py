@@ -1,9 +1,11 @@
 """Generated issuer, native reservation and control-worker witnesses for one bounded EVE fit."""
 
 import json
+import sqlite3
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock
@@ -14,6 +16,7 @@ from opentour_cell.pilot import eve_authority as ea
 from opentour_cell.pilot import fit_dispatch as fd
 from opentour_cell.pilot import learning_runs as lr
 from opentour_cell.pilot import signed_records as sr
+from opentour_cell.pilot.engagement_epochs import EngagementLedger
 from opentour_cell.pilot.eve_exchange import Exchange, digest, run_ref
 from opentour_cell.pilot.eve_learning_service import EveLearningService
 from opentour_cell.pilot.mandate_fit_ledger import MandateFitLedger
@@ -587,7 +590,10 @@ def test_public_intake_reuses_native_consent_without_categorical_confirmation(
 
 
 @pytest.mark.parametrize("approved", [("a" * 64, "a" * 64, True, True)], indirect=True)
-@pytest.mark.parametrize("change", ["current", "withdrawn", "replaced"])
+@pytest.mark.parametrize(
+    "change",
+    ["current", "withdrawn", "replaced", "source-expiry", "pending-retired", "active-retired"],
+)
 def test_public_slack_retry_rechecks_unadmitted_intake(approved, monkeypatch, change):
     site, _, ledger, authority, payload = approved
     spec = payload["reservation"]
@@ -597,9 +603,38 @@ def test_public_slack_retry_rechecks_unadmitted_intake(approved, monkeypatch, ch
     monkeypatch.setattr(ea, "PUBLIC_EVE_ENGAGEMENT", site.engagement)
     monkeypatch.setattr(ea, "PUBLIC_EVE_MANDATE", spec["mandate_id"])
     monkeypatch.setattr(authority, "_check_scan", Mock())
+    from opentour_cell.pilot import live_authority
+
+    leases = EngagementLedger(site.directory)
+    resource, lease = "generated-resource", "generated-lease"
+    leases.record_engagement(
+        site.tenant,
+        site.engagement,
+        lease_ref=lease,
+        authority_digest="4" * 64,
+        resources=(resource,),
+        lineage_ref="generated-lineage",
+        checkpoint=0,
+        budget_limit=0,
+    )
+    leases.activate(site.tenant, site.engagement)
+
+    @contextmanager
+    def source_guard(directory, tenant, workflow):
+        assert (directory, tenant, workflow) == (site.directory, site.tenant, spec["workflow"])
+        with leases.pin():
+            leases.live_gate(tenant, site.engagement, resource, lease)
+            yield {
+                "dataset_ref": spec["dataset"],
+                "dataset_revision": spec["dataset_revision"],
+                "expires_at": spec["deadline"] - int(change == "source-expiry"),
+            }
+
+    monkeypatch.setattr(live_authority, "public_eve_source_guard", source_guard)
+    client = lr.LearningSelection.read(site.directory / ea.SELECTION_FILE).client
     journal = Journal(
         site.directory / "slack-pilot.sqlite3",
-        _json([scope.organization, scope.workspace, "AAPP", spec["channel"], str(site.directory)]),
+        _json([scope.organization, scope.workspace, client, spec["channel"], str(site.directory)]),
     )
     exchange = Exchange(site.directory / "eve-exchange")
     service = EveLearningService(authority, exchange, site.directory, spec["channel"])
@@ -614,6 +649,14 @@ def test_public_slack_retry_rechecks_unadmitted_intake(approved, monkeypatch, ch
     def interrupt(*args, **kwargs):
         raise OSError("generated interruption before exchange admission")
 
+    if change == "source-expiry":
+        assert service.plan(scope) is None
+        with pytest.raises(ValueError, match="eve_public_fit_source_expiry"):
+            start()
+        assert exchange.get(reservation) is None
+        assert ledger.get(reservation).execution.stage == fd.Stage.RESERVED
+        return
+
     assert service.plan(scope).can_improve
     with monkeypatch.context() as failure:
         failure.setattr(exchange, "admit", interrupt)
@@ -625,7 +668,17 @@ def test_public_slack_retry_rechecks_unadmitted_intake(approved, monkeypatch, ch
     assert claimed.execution.submissions == 1
     assert exchange.get(reservation) is None
 
-    if change != "current":
+    if change == "pending-retired":
+        leases.retire(site.tenant, site.engagement)
+        assert service.plan(scope) is None
+        assert service.retired_status(scope.actor, scope.workflow, client) is None
+        with pytest.raises(ValueError, match="epoch_terminal"):
+            start()
+        assert exchange.get(reservation) is None
+        assert ledger.get(reservation) == claimed
+        return
+
+    if change in {"withdrawn", "replaced"}:
         if change == "withdrawn":
             source_intake.withdraw_intake(site.store, _TRAINING_ATTESTATION)
         else:
@@ -655,7 +708,10 @@ def test_public_slack_retry_rechecks_unadmitted_intake(approved, monkeypatch, ch
     ea.renew_host_permit(site.directory, site.tenant)
     allowed = exchange.get(reservation)["permit_until"]
     assert allowed > before
-    source_intake.withdraw_intake(site.store, _TRAINING_ATTESTATION)
+    if change == "active-retired":
+        leases.retire(site.tenant, site.engagement)
+    else:
+        source_intake.withdraw_intake(site.store, _TRAINING_ATTESTATION)
     assert start() == queued
     assert service.plan(scope).current_run == queued.run_ref
     assert not service.plan(scope).can_improve
@@ -679,8 +735,44 @@ def test_public_slack_retry_rechecks_unadmitted_intake(approved, monkeypatch, ch
         return service.control(scope, queued.run_ref, action, current.revision, key)
 
     assert service.status(scope, queued.run_ref).completed_steps == 1
+    if change != "active-retired":
+        assert service.retired_status(scope.actor, scope.workflow, client) is None
     assert control("pause").state == "pausing"
-    assert control("stop").state == "stopping"
+    assert exchange.observe(exchange.get(reservation), "paused", checkpoint=1)
+    if change == "active-retired":
+        with pytest.raises(ValueError, match="epoch_terminal"):
+            control("resume")
+    else:
+        with pytest.raises(lr.LearningRunError, match="learning_run_unavailable") as denied:
+            control("resume")
+        assert str(denied.value.__cause__) == "source_training_not_authorized"
+    if change == "active-retired":
+        assert service.retired_status(scope.actor, scope.workflow, "other-app") is None
+        assert service.retired_status("other-reviewer", scope.workflow, client) is None
+        with exchange.transaction() as db:
+            db.execute(
+                "UPDATE eve_jobs SET approval_key='forged' WHERE reservation_ref=?", (reservation,)
+            )
+        assert service.retired_status(scope.actor, scope.workflow, client) is None
+        with exchange.transaction() as db:
+            db.execute(
+                "UPDATE eve_jobs SET approval_key=? WHERE reservation_ref=?", (click, reservation)
+            )
+        plan, observed = service.retired_status(scope.actor, scope.workflow, client)
+        assert plan.current_run == queued.run_ref and not plan.can_improve
+        assert observed.state == "paused" and observed.controls() == ("stop",)
+        assert observed.completed_steps is observed.checkpoint_step is observed.total_steps is None
+        run = journal.opaque("learning_run", [scope.__dict__, queued.run_ref])
+        version = journal.opaque(
+            "control", [run, spec["plan_ref"], observed.revision, digest(spec)]
+        )
+        key = journal.opaque("learning_control", [run + "." + version, "stop"])
+        with pytest.raises(ValueError, match="eve_learning_unavailable"):
+            service.stop_retired(scope, queued.run_ref, observed.revision, "forged", client)
+        service.stop_retired(scope, queued.run_ref, observed.revision, key, client)
+        assert exchange.get(reservation)["state"] == "stopping"
+    else:
+        assert control("stop").state == "stopping"
     assert exchange.observe(exchange.get(reservation), "stopped")
     ea.renew_host_permit(site.directory, site.tenant)
     accounted = ledger.get(reservation).execution
@@ -688,5 +780,46 @@ def test_public_slack_retry_rechecks_unadmitted_intake(approved, monkeypatch, ch
     assert accounted.hold_reason == "usage_unverifiable"
     assert accounted.charged_minor_units == spec["max_cents"]
     assert exchange.unreported() == []
+    if change == "active-retired":
+        _, observed = service.retired_status(scope.actor, scope.workflow, client)
+        assert observed.state == "stopped" and not observed.controls()
     ea.renew_host_permit(site.directory, site.tenant)
     assert ledger.get(reservation).execution == accounted
+
+
+def test_native_fit_reservation_holds_effect_guard_through_commit(approved):
+    site, _, ledger, _, payload = approved
+    key = payload["reservation"]["reservation_ref"]
+    initial = ledger.get(key)
+    guarded = []
+    available = True
+
+    @contextmanager
+    def reserve_guard(record):
+        assert record == initial.record
+        if not available:
+            raise ValueError("generated public source retired")
+        yield
+        # A distinct database reader can see the reservation alias only after the commit.
+        with sqlite3.connect(site.registry.path) as db:
+            guarded.append(db.execute("SELECT count(*) FROM dispatch_aliases").fetchone()[0])
+
+    checked = MandateFitLedger(site.registry, reserve_guard=reserve_guard)
+    assert checked.reserve(
+        initial.record,
+        client="fixture",
+        operation_key="new-alias",
+        recheck=lambda _: pytest.fail("a replay cannot charge again"),
+    ).replayed
+    assert guarded == [initial.aliases + 1]
+    available = False
+    with pytest.raises(ValueError, match="generated public source retired"):
+        checked.reserve(
+            initial.record,
+            client="fixture",
+            operation_key="must-not-appear",
+            recheck=lambda _: pytest.fail("a retired source cannot charge"),
+        )
+    actual = ledger.get(key)
+    assert actual.execution == initial.execution
+    assert actual.aliases == initial.aliases + 1

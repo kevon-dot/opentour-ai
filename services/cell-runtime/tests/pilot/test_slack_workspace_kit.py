@@ -134,6 +134,11 @@ def test_reproducible_kit_runs_isolated_data_mcp_and_slack_entrypoints(tmp_path,
             sha, name = line.split("  ")
             assert sha == hashlib.sha256(archive.read(name)).hexdigest()
     with ZipFile(target / "opentour-slack.pyz") as archive:
+        public_source = "opentour_cell/pilot/eve_public_source.py"
+        assert (
+            archive.read(public_source)
+            == (repo / settings["CELL"] / "src" / public_source).read_bytes()
+        )
         assert "opentour_cell/pilot/workflow_index.py" in archive.namelist()
         assert "opentour_cell/pilot/workflow_index_authority.py" in archive.namelist()
         assert "opentour_cell/pilot/recipient_lifecycle.py" in archive.namelist()
