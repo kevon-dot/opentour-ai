@@ -166,6 +166,7 @@ def _covered_host_seconds(observation: dict[str, Any]) -> int:
     submitted, started, cleanup = (
         flex[name] for name in ("submitted_at", "first_started_at", "cleanup_deadline")
     )
+    provider_deadline = observation["provider_deadline"]
     _need(
         observation["zone"] == "us-central1-a"
         and flex["queue_seconds"] == _FLEX_QUEUE_SECONDS
@@ -174,7 +175,9 @@ def _covered_host_seconds(observation: dict[str, Any]) -> int:
         and started <= submitted + _FLEX_START_CUTOFF_SECONDS
         and started == flex["last_started_at"]
         and started <= observation["observed_at"]
-        and observation["provider_deadline"] == started + _FLEX_RUNTIME_SECONDS
+        and submitted + _FLEX_RUNTIME_SECONDS
+        <= provider_deadline
+        <= started + _FLEX_RUNTIME_SECONDS
         and cleanup == submitted + _FLEX_CLEANUP_SECONDS,
         "eve_precharge_flex_window_unverified",
     )

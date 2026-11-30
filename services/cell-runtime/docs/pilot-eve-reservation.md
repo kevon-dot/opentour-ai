@@ -118,7 +118,8 @@ fields are `fit_intent_digest` and an `observation` object:
   600 seconds and the runtime is 7,800 seconds. The instance must first start at or after
   provider creation and by 720 seconds after submission. Creation must be at or after
   submission. The latest start must equal the first start, and observation must follow that
-  start. The provider DELETE deadline must equal the actual start plus 7,800 seconds.
+  start. Use the observed provider DELETE deadline. It may fall as early as submission plus
+  7,800 seconds and must fall no later than the actual first start plus 7,800 seconds.
   Confirm the original operation and runtime readback before signing. A queued VM supplies no
   fit authority. [Flex-start VM request](https://docs.cloud.google.com/compute/docs/instances/create-flex-start-vm)
 - Host readback includes `gpu_model`, `gpu_memory_mib`, `driver`, `cuda`, `free_disk_bytes`,

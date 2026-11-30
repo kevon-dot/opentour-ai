@@ -516,6 +516,38 @@ def test_flex_host_at_queue_cutoff_covers_cleanup_without_extending_fit(flex_hos
     assert host.details["estimated_all_in_cents"] == 858
 
 
+@pytest.mark.parametrize("seconds_earlier", [14, 720])
+def test_flex_host_accepts_earlier_provider_deadline(flex_host_probe, seconds_earlier):
+    live, item, payload, now = flex_host_probe
+    observation = payload["observation"]
+    deadline = observation["provider_deadline"] - seconds_earlier
+    observation["provider_deadline"] = observation["deadline"] = deadline
+    item.spend["reservation"]["deadline"] = deadline
+    payload["not_after"] = stamp(deadline)
+
+    host = live._host_from_payload(payload, item, now)
+
+    assert host.valid_until == deadline
+    assert host.details["provider_deadline"] == deadline
+    assert live._covered_host_seconds(host.details) == 8820
+
+
+@pytest.mark.parametrize("reservation_overrun", [False, True])
+def test_flex_host_refuses_expiry_after_earlier_provider_deadline(
+    flex_host_probe, reservation_overrun
+):
+    live, item, payload, now = flex_host_probe
+    observation = payload["observation"]
+    deadline = observation["provider_deadline"] - 14
+    observation["provider_deadline"] = deadline
+    reservation_deadline = deadline + 1 if reservation_overrun else deadline
+    observation["deadline"] = item.spend["reservation"]["deadline"] = reservation_deadline
+    payload["not_after"] = stamp(deadline + 1)
+
+    with pytest.raises(entry.ReservationHeld, match="eve_precharge_host_unverified"):
+        live._host_from_payload(payload, item, now)
+
+
 @pytest.mark.parametrize(
     "changed",
     [
@@ -548,7 +580,8 @@ def test_flex_host_refuses_changed_or_ambiguous_operation(flex_host_probe, chang
         "started_late",
         "before_provider_created",
         "observed_before_start",
-        "provider_deadline_changed",
+        "provider_deadline_too_early",
+        "provider_deadline_too_late",
         "cleanup_deadline_changed",
         "fallback_zone",
         "pending",
@@ -570,7 +603,8 @@ def test_flex_host_refuses_unbounded_or_unavailable_run(flex_host_probe, field):
         ),
         "before_provider_created": ({"provider_created_at": started + 1}, {}),
         "observed_before_start": ({"observed_at": started - 1}, {}),
-        "provider_deadline_changed": ({"provider_deadline": deadline + 1}, {}),
+        "provider_deadline_too_early": ({"provider_deadline": flex["submitted_at"] + 7799}, {}),
+        "provider_deadline_too_late": ({"provider_deadline": deadline + 1}, {}),
         "cleanup_deadline_changed": ({}, {"cleanup_deadline": flex["cleanup_deadline"] - 1}),
         "fallback_zone": ({"zone": "us-central1-c"}, {}),
         "pending": ({"status": "PROVISIONING"}, {}),
