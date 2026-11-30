@@ -2,6 +2,7 @@
 
 import hashlib
 from collections.abc import Callable
+from importlib import import_module
 from importlib.metadata import version
 from pathlib import Path
 from typing import Any
@@ -36,8 +37,8 @@ def compile_constrained_generator(model: Any, tokenizer: Any) -> Callable[[Any, 
     )
     _need(version("xgrammar") == CAPTURE_DECODER_VERSION, "capture_decoder_version_changed")
 
-    import xgrammar as xgr
-    from xgrammar.contrib.hf import LogitsProcessor
+    xgr = import_module("xgrammar")
+    logits_processor = import_module("xgrammar.contrib.hf").LogitsProcessor
 
     info = xgr.TokenizerInfo.from_huggingface(
         tokenizer, vocab_size=VOCAB_SIZE, stop_token_ids=[EOS]
@@ -58,7 +59,7 @@ def compile_constrained_generator(model: Any, tokenizer: Any) -> Callable[[Any, 
             pad_token_id=EOS,
             forced_eos_token_id=None,
             return_dict_in_generate=False,
-            logits_processor=[LogitsProcessor(compiled)],
+            logits_processor=[logits_processor(compiled)],
         )
         _need(output.shape[0] == 1, "capture_grammar_single_sequence_required")
         continuation = output[0, input_ids.shape[1] :].tolist()
@@ -79,6 +80,8 @@ def compile_constrained_generator(model: Any, tokenizer: Any) -> Callable[[Any, 
         raw = tokenizer.decode(
             continuation[:-1], skip_special_tokens=False, clean_up_tokenization_spaces=False
         )
+        if not isinstance(raw, str):
+            raise ValueError("expected_decoded_text")
         parse_output(raw)
         return raw
 
