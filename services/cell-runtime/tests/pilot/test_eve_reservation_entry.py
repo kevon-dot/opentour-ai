@@ -384,11 +384,11 @@ def test_second_plan_cannot_replace_a_sealed_current_plan(tmp_path, proposal, mo
     assert before == path.read_bytes()
 
 
-def _host_probe(proposal, *, flex=False):
+def _host_probe(proposal, *, flex_window=None):
     from opentour_cell.pilot import eve_public_admission as live
 
     draft, context, binding, now = proposal
-    if flex:
+    if flex_window:
         draft = draft | {"max_cents": 1000, "hourly_cents": 350}
     tokenizer, template = live._TOKENIZER, live._TEMPLATE
     host_ref = "gce-1234567890123"
@@ -438,13 +438,14 @@ def _host_probe(proposal, *, flex=False):
         "benchmark_manifest_digest": "sha256:" + "7" * 64,
         "request_sha256": "8" * 64,
     }
-    if flex:
+    if flex_window:
+        runtime, outer = flex_window
         submitted, started = now - 800, now - 80
         observation.update(
             provisioning_model="FLEX_START",
             provider_created_at=submitted,
-            provider_deadline=started + 7800,
-            estimated_all_in_cents=858,
+            provider_deadline=started + runtime,
+            estimated_all_in_cents=(outer * spec["hourly_cents"] + 3599) // 3600,
             flex={
                 "request_id": "abcdef01-2345-4678-9abc-def012345678",
                 "request_sha256": "a" * 64,
@@ -454,8 +455,8 @@ def _host_probe(proposal, *, flex=False):
                 "first_started_at": started,
                 "last_started_at": started,
                 "queue_seconds": 600,
-                "max_run_seconds": 7800,
-                "cleanup_deadline": submitted + 8820,
+                "max_run_seconds": runtime,
+                "cleanup_deadline": submitted + outer,
             },
         )
     payload = {
@@ -475,9 +476,14 @@ def host_probe(proposal):
     return _host_probe(proposal)
 
 
+@pytest.fixture(params=[(7800, 8820), (4680, 5700)], ids=["historical", "short"])
+def flex_window(request):
+    return request.param
+
+
 @pytest.fixture
-def flex_host_probe(proposal):
-    return _host_probe(proposal, flex=True)
+def flex_host_probe(proposal, flex_window):
+    return _host_probe(proposal, flex_window=flex_window)
 
 
 @pytest.mark.parametrize(
@@ -507,17 +513,19 @@ def test_signed_host_binding_refuses_wrong_host_readiness_or_price(host_probe, c
         live._host_from_payload(payload | {"observation": observation}, item, now)
 
 
-def test_flex_host_at_queue_cutoff_covers_cleanup_without_extending_fit(flex_host_probe):
+def test_flex_host_at_queue_cutoff_covers_cleanup_without_extending_fit(
+    flex_host_probe, flex_window
+):
     live, item, payload, now = flex_host_probe
     host = live._host_from_payload(payload, item, now)
     assert host.valid_until == item.spend["reservation"]["deadline"]
     assert host.details["flex"]["first_started_at"] == host.details["flex"]["submitted_at"] + 720
     assert host.details["flex"]["cleanup_deadline"] == host.details["provider_deadline"] + 300
-    assert host.details["estimated_all_in_cents"] == 858
+    assert live._covered_host_seconds(host.details) == flex_window[1]
 
 
 @pytest.mark.parametrize("seconds_earlier", [14, 720])
-def test_flex_host_accepts_earlier_provider_deadline(flex_host_probe, seconds_earlier):
+def test_flex_host_accepts_earlier_provider_deadline(flex_host_probe, flex_window, seconds_earlier):
     live, item, payload, now = flex_host_probe
     observation = payload["observation"]
     deadline = observation["provider_deadline"] - seconds_earlier
@@ -529,7 +537,7 @@ def test_flex_host_accepts_earlier_provider_deadline(flex_host_probe, seconds_ea
 
     assert host.valid_until == deadline
     assert host.details["provider_deadline"] == deadline
-    assert live._covered_host_seconds(host.details) == 8820
+    assert live._covered_host_seconds(host.details) == flex_window[1]
 
 
 @pytest.mark.parametrize("reservation_overrun", [False, True])
@@ -562,6 +570,8 @@ def test_flex_host_refuses_expiry_after_earlier_provider_deadline(
         {"submitted_at": True},
         {"queue_seconds": 601},
         {"max_run_seconds": 7799},
+        {"max_run_seconds": 4679},
+        {"max_run_seconds": True},
         {"cleanup_deadline": None},
         {"unknown_cleanup": True},
     ],
@@ -583,6 +593,7 @@ def test_flex_host_refuses_changed_or_ambiguous_operation(flex_host_probe, chang
         "provider_deadline_too_early",
         "provider_deadline_too_late",
         "cleanup_deadline_changed",
+        "mixed_window",
         "fallback_zone",
         "pending",
         "underpriced_cleanup",
@@ -595,6 +606,9 @@ def test_flex_host_refuses_unbounded_or_unavailable_run(flex_host_probe, field):
     flex = observation["flex"]
     started = flex["first_started_at"]
     deadline = observation["provider_deadline"]
+    runtime = flex["max_run_seconds"]
+    earliest_deadline = flex["submitted_at"] + runtime
+    estimate = observation["estimated_all_in_cents"]
     observation_change, flex_change = {
         "restarted": ({}, {"last_started_at": started + 1}),
         "started_late": (
@@ -603,12 +617,13 @@ def test_flex_host_refuses_unbounded_or_unavailable_run(flex_host_probe, field):
         ),
         "before_provider_created": ({"provider_created_at": started + 1}, {}),
         "observed_before_start": ({"observed_at": started - 1}, {}),
-        "provider_deadline_too_early": ({"provider_deadline": flex["submitted_at"] + 7799}, {}),
+        "provider_deadline_too_early": ({"provider_deadline": earliest_deadline - 1}, {}),
         "provider_deadline_too_late": ({"provider_deadline": deadline + 1}, {}),
         "cleanup_deadline_changed": ({}, {"cleanup_deadline": flex["cleanup_deadline"] - 1}),
+        "mixed_window": ({}, {"max_run_seconds": 4680 if runtime == 7800 else 7800}),
         "fallback_zone": ({"zone": "us-central1-c"}, {}),
         "pending": ({"status": "PROVISIONING"}, {}),
-        "underpriced_cleanup": ({"estimated_all_in_cents": 857}, {}),
+        "underpriced_cleanup": ({"estimated_all_in_cents": estimate - 1}, {}),
         "past_cap": ({"estimated_all_in_cents": 1001}, {}),
     }[field]
     observation.update(observation_change)

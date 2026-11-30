@@ -122,8 +122,7 @@ _FLEX_FIELDS = _FLEX_TIMES | {
 }
 _FLEX_QUEUE_SECONDS = 600
 _FLEX_START_CUTOFF_SECONDS = 720
-_FLEX_RUNTIME_SECONDS = 7800
-_FLEX_CLEANUP_SECONDS = 8820
+_FLEX_WINDOWS_SECONDS = frozenset({(7800, 8820), (4680, 5700)})
 
 
 @dataclass(frozen=True)
@@ -166,23 +165,22 @@ def _covered_host_seconds(observation: dict[str, Any]) -> int:
     submitted, started, cleanup = (
         flex[name] for name in ("submitted_at", "first_started_at", "cleanup_deadline")
     )
+    runtime = flex["max_run_seconds"]
+    covered_seconds = cleanup - submitted
     provider_deadline = observation["provider_deadline"]
     _need(
         observation["zone"] == "us-central1-a"
         and flex["queue_seconds"] == _FLEX_QUEUE_SECONDS
-        and flex["max_run_seconds"] == _FLEX_RUNTIME_SECONDS
+        and (runtime, covered_seconds) in _FLEX_WINDOWS_SECONDS
         and 0 < submitted <= observation["provider_created_at"] <= started
         and started <= submitted + _FLEX_START_CUTOFF_SECONDS
         and started == flex["last_started_at"]
         and started <= observation["observed_at"]
-        and submitted + _FLEX_RUNTIME_SECONDS
-        <= provider_deadline
-        <= started + _FLEX_RUNTIME_SECONDS
-        and cleanup == submitted + _FLEX_CLEANUP_SECONDS,
+        and submitted + runtime <= provider_deadline <= started + runtime,
         "eve_precharge_flex_window_unverified",
     )
     # Runtime authority still ends on the provider deadline. Pricing covers cleanup as well.
-    return int(cleanup - submitted)
+    return covered_seconds
 
 
 def _host_from_payload(payload: dict[str, object], item: entry.Prepared, now: float) -> Host:
