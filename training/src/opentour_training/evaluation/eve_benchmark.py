@@ -207,7 +207,9 @@ def freeze_manifest(
     alpha: float,
     materiality_min_errors: int,
     min_recurring_families: int,
-    adjudicator_kind: Literal["generated_fixture", "pi_school_domain_reviewer"],
+    adjudicator_kind: Literal[
+        "generated_fixture", "pi_school_domain_reviewer", "public_rehearsal_operator"
+    ],
     ground_truth_audit_receipt_ref: str | None = None,
 ) -> FrozenManifest:
     """Freeze cases, families, rubric, scorer, arms and thresholds BEFORE any output exists."""
