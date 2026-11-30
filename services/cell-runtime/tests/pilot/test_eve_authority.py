@@ -14,6 +14,7 @@ import pytest
 from opentour_cell.pilot import autonomous_cycle, cycle_worker, source_intake
 from opentour_cell.pilot import eve_authority as ea
 from opentour_cell.pilot import fit_dispatch as fd
+from opentour_cell.pilot import learning_mandate as lm
 from opentour_cell.pilot import learning_runs as lr
 from opentour_cell.pilot import signed_records as sr
 from opentour_cell.pilot.engagement_epochs import EngagementLedger
@@ -602,6 +603,7 @@ def test_public_slack_retry_rechecks_unadmitted_intake(approved, monkeypatch, ch
     # Use the public check for a generated engagement; the scan guard has its own fixtures.
     monkeypatch.setattr(ea, "PUBLIC_EVE_ENGAGEMENT", site.engagement)
     monkeypatch.setattr(ea, "PUBLIC_EVE_MANDATE", spec["mandate_id"])
+    monkeypatch.setattr(lm, "PUBLIC_EVE_MANDATE", spec["mandate_id"])
     monkeypatch.setattr(authority, "_check_scan", Mock())
     from opentour_cell.pilot import live_authority
 

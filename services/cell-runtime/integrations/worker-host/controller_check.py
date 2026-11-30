@@ -80,13 +80,14 @@ def prepare_public_eve(directory: Path, config: Any, policy: dict[str, Any]) -> 
     from opentour_cell.pilot import learning_mandate as lm
     from opentour_cell.pilot import learning_runs as lr
     from opentour_cell.pilot.live_authority import enroll_public_eve_source
+    from opentour_cell.pilot.training import PUBLIC_EVE_ENGAGEMENT
 
     actor = config.reviewer
     grant = eve_scan.read_discovery_scope(
         directory, config.organization, config.team, config.channel
     )
     if (
-        grant["engagement_id"] != lm.PUBLIC_EVE_ENGAGEMENT
+        grant["engagement_id"] != PUBLIC_EVE_ENGAGEMENT
         or grant["mandate_id"] != lm.PUBLIC_EVE_MANDATE
         or grant["workflow"] != policy["workflow"]
         or grant["workflow"] != config.live_workflow_ref
@@ -108,7 +109,7 @@ def prepare_public_eve(directory: Path, config: Any, policy: dict[str, Any]) -> 
                 "--organization",
                 tenant,
                 "--engagement",
-                lm.PUBLIC_EVE_ENGAGEMENT,
+                PUBLIC_EVE_ENGAGEMENT,
                 "--owner",
                 actor,
             ]
@@ -187,6 +188,7 @@ def check() -> None:
     from opentour_cell.pilot.live_authority import PrivateLiveAuthority
     from opentour_cell.pilot.repair_workflow import _private_json
     from opentour_cell.pilot.slack_adapter import Settings
+    from opentour_cell.pilot.training import PUBLIC_EVE_ENGAGEMENT
     from slack_sdk.version import __version__
 
     if __version__ != "3.47.0":
@@ -210,7 +212,7 @@ def check() -> None:
     if not os.path.lexists(directory / eve_scan.DISCOVERY_FILE):
         raise ValueError("scan_enrollment_missing")
     if preparing:
-        policy, _ = lm._public_eve_policy(directory, config.organization, lm.PUBLIC_EVE_ENGAGEMENT)
+        policy, _ = lm._public_eve_policy(directory, config.organization, PUBLIC_EVE_ENGAGEMENT)
         scan = prepare_public_eve(directory, config, policy)
     else:
         scan = eve_scan.EveScanService(

@@ -170,10 +170,10 @@ class EveLearningService:
         from opentour_cell.pilot.engagement_epochs import EngagementLedger
         from opentour_cell.pilot.eve_authority import (
             PUBLIC_EVE_ENGAGEMENT,
-            PUBLIC_EVE_MANDATE,
             SELECTION_FILE,
         )
         from opentour_cell.pilot.eve_exchange import run_ref
+        from opentour_cell.pilot.learning_mandate import PUBLIC_EVE_MANDATE
         from opentour_cell.pilot.learning_runs import LearningSelection
 
         _require(scope.engagement == PUBLIC_EVE_ENGAGEMENT)
