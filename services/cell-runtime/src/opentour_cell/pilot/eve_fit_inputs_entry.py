@@ -12,7 +12,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Never
 
-from opentour_cell.pilot import eve_authority, eve_task, live_authority, signed_records
+from opentour_cell.pilot import eve_authority, eve_task, live_authority
 from opentour_cell.pilot.eve_scan import EveScanService
 from opentour_cell.pilot.learning_mandate import PUBLIC_EVE_MANDATE
 
@@ -71,6 +71,8 @@ def _protected_membership(rows: Sequence[dict[str, Any]], manifest: Any, benchma
 def _stage(
     args: argparse.Namespace, custodian: Any, owner_fd: int, handoff_fd: int
 ) -> dict[str, object]:
+    from opentour_cell.pilot import signed_records
+
     benchmark = importlib.import_module("opentour_training.evaluation.eve_benchmark")
     scan = importlib.import_module("opentour_training.evaluation.eve_scan_capture")
     evidence = importlib.import_module("opentour_training.evaluation.eve_public_residual")
