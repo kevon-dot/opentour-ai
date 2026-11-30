@@ -169,14 +169,9 @@ def _reviewed_residual(
     return families[family], len(roots[family]), verified, fixes, regressions
 
 
-def _check_fit_inputs(
-    development: bytes,
-    protected: bytes,
-    residual: set[str],
-    cases: list[dict[str, Any]],
-    refs: Sequence[eb.ReferenceJudgment],
-    manifest: eb.FrozenManifest,
-) -> None:
+def _fit_development_rows(
+    residual: set[str], cases: list[dict[str, Any]], refs: Sequence[eb.ReferenceJudgment]
+) -> list[dict[str, Any]]:
     task = importlib.import_module("opentour_cell.pilot.eve_task")
     key = {ref.case_id: ref for ref in refs}
     expected = []
@@ -203,6 +198,19 @@ def _check_fit_inputs(
                 "answer": ref.answer,
             }
         )
+    return expected
+
+
+def _check_fit_inputs(
+    development: bytes,
+    protected: bytes,
+    residual: set[str],
+    cases: list[dict[str, Any]],
+    refs: Sequence[eb.ReferenceJudgment],
+    manifest: eb.FrozenManifest,
+) -> None:
+    task = importlib.import_module("opentour_cell.pilot.eve_task")
+    expected = _fit_development_rows(residual, cases, refs)
     _need(development == task.host_fit_json(expected), "exact_fit_input_lineage_mismatch")
     membership = json.loads(protected)
     _need(

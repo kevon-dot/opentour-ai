@@ -11,6 +11,34 @@ authority.
 Use the pinned worker Python and the installed zipapp. Set the paths and scope to the values
 already approved for the private site.
 
+## Stage the exact fit inputs
+
+After the canonical capture and paired review, put `operator-review-draft.json` in the owner-only
+proof directory beside `manifest.json`, `request.json`, `capture.json`, and
+`development-judgments.json`. The draft contains the exact `request_sha256` and `capture_digest`
+and a `reviews` array. Record each frozen development case once using `case_id`, `baseline`,
+`simple_repair`, and `failure_family`. The outcome values are `correct_answer`,
+`correct_abstention`, `serious_error`, `inappropriate_refusal`, and `unresolved`. Supply a
+reviewed `failure_family` only where both arms produced a serious error. Leave it null otherwise.
+
+```sh
+"$OPENTOUR_WORKER_PYTHON" -I -B "$OPENTOUR_WORKER_KIT/opentour-slack.pyz" \
+  eve-fit-inputs --directory "$OPENTOUR_WORKER_DIRECTORY" \
+  --organization "$OPENTOUR_ORGANIZATION" --workspace "$OPENTOUR_SLACK_WORKSPACE" \
+  --channel "$OPENTOUR_SLACK_CHANNEL" --owner "$OPENTOUR_SLACK_OWNER" \
+  --handoff-dir "$OPENTOUR_PRIVATE_PROOF_DIRECTORY" \
+  --intake-revision "$OPENTOUR_INTAKE_REVISION" --manifest-digest "$OPENTOUR_MANIFEST_DIGEST" \
+  --max-new-tokens "$OPENTOUR_CAPTURE_MAX_NEW_TOKENS"
+```
+
+Use the same intake, manifest and token limit as the canonical capture request. The command
+stages only the eligible recurring development rows and the frozen held-out fingerprints. It
+returns the two file digests and development row count. The owner and custodian use the digests
+to sign the operator review and protected membership separately. The unsigned draft and staged
+files carry no approval or compute authority.
+
+## Prepare the spend request
+
 ```sh
 "$OPENTOUR_WORKER_PYTHON" -I -B "$OPENTOUR_WORKER_KIT/opentour-slack.pyz" \
   eve-reservation prepare --directory "$OPENTOUR_WORKER_DIRECTORY" \
@@ -26,7 +54,7 @@ The input must be a regular owner-only JSON file under an owner-only directory. 
 | Fields | Source |
 | --- | --- |
 | `intake_revision` | Hash of the admitted, training-authorized intake for the current native watch snapshot. |
-| `development_sha256`, `protected_sha256` | Exact development and membership files from the [host input handoff](pilot-eve-worker.md), staged in the worker's private `eve-host-inputs` directory, with each filename its SHA-256 plus `.json`. |
+| `development_sha256`, `protected_sha256` | Exact development and membership digests returned by `eve-fit-inputs`. Their private files in `eve-host-inputs` are named by SHA-256 plus `.json`. |
 | `incumbent_ref`, `benchmark_ref`, `baseline_ref` | Current approved version identifiers for the frozen benchmark and its baseline. |
 | `evaluation_id`, `evaluation_revision`, `recipe` | Trusted development residual receipt and its exact native fixed-step recipe. With `--proof-directory`, `evaluation_revision` may be omitted. A supplied value must match the verified revision. Use integer zero for `min_improvement`. |
 | `grant_revision`, `license_ref`, `capability_receipt_ref` | Current authorized connector grant, license and observed-capability references. |
