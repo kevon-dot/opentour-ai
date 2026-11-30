@@ -14,6 +14,7 @@ from typing import Any, Never
 
 from opentour_cell.pilot import eve_authority, eve_task, live_authority, signed_records
 from opentour_cell.pilot.eve_scan import EveScanService
+from opentour_cell.pilot.learning_mandate import PUBLIC_EVE_MANDATE
 
 HOST_INPUTS = "eve-host-inputs"
 
@@ -85,7 +86,7 @@ def _stage(
     with service.current(actor, write=False) as scope:
         _need(
             scope["engagement_id"] == evidence.ENGAGEMENT
-            and scope["mandate_id"] == eve_authority.PUBLIC_EVE_MANDATE
+            and scope["mandate_id"] == PUBLIC_EVE_MANDATE
             and scope["can_control"]
         )
     manifest = benchmark.manifest_from_json(custodian._json(handoff_fd, "manifest.json"))

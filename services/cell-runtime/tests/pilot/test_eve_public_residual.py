@@ -313,7 +313,7 @@ def fit_staging(evidence, tmp_path, monkeypatch):
     handoff.mkdir(mode=0o700)
     owner.chmod(0o700)
     scope = evidence.site.current
-    scope.update(mandate_id=entry.eve_authority.PUBLIC_EVE_MANDATE, can_control=True)
+    scope.update(mandate_id=entry.PUBLIC_EVE_MANDATE, can_control=True)
 
     def source_guard(directory, tenant, workflow, *, connection_revision):
         assert (directory, tenant, workflow, connection_revision) == (
