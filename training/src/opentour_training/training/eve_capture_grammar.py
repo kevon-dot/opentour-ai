@@ -48,6 +48,14 @@ def compile_constrained_generator(model: Any, tokenizer: Any) -> Callable[[Any, 
 
     def generate(input_ids: Any, max_new_tokens: int) -> str:
         _need(input_ids.shape[0] == 1, "capture_grammar_single_sequence_required")
+        processor = logits_processor(compiled)
+
+        def mask_on_cpu(token_ids: Any, scores: Any) -> Any:
+            # The pinned XGrammar CUDA backend JITs with Triton. The isolated trainer
+            # has no host compiler. Keep its grammar mask on CPU and return the logits
+            # to the model's device without changing dtype or unmasked scores.
+            return processor(token_ids.cpu(), scores.cpu()).to(scores.device)
+
         output = model.generate(
             input_ids,
             attention_mask=input_ids.new_ones(input_ids.shape),
@@ -59,7 +67,7 @@ def compile_constrained_generator(model: Any, tokenizer: Any) -> Callable[[Any, 
             pad_token_id=EOS,
             forced_eos_token_id=None,
             return_dict_in_generate=False,
-            logits_processor=[logits_processor(compiled)],
+            logits_processor=[mask_on_cpu],
         )
         _need(output.shape[0] == 1, "capture_grammar_single_sequence_required")
         continuation = output[0, input_ids.shape[1] :].tolist()

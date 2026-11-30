@@ -121,6 +121,38 @@ def test_compiles_once_and_uses_fresh_greedy_matchers(runtime):
         assert flags["forced_eos_token_id"] is None
 
 
+def test_grammar_mask_uses_cpu_and_returns_scores_to_the_model_device(runtime, monkeypatch):
+    class ScoreRow:
+        def __init__(self, values, device):
+            self.values = values
+            self.device = device
+
+        def cpu(self):
+            return self.to("cpu")
+
+        def to(self, device):
+            return ScoreRow(self.values, device)
+
+    def make_processor(compiled):
+        def mask(token_ids, scores):
+            assert token_ids.device == scores.device == "cpu"
+            return ScoreRow([scores.values[0], float("-inf")], "cpu")
+
+        return mask
+
+    monkeypatch.setattr(sys.modules["xgrammar.contrib.hf"], "LogitsProcessor", make_processor)
+    model = Model()
+    generate = grammar.compile_constrained_generator(model, Tokenizer())
+    assert generate(Tensor([5, 6]), 128) == WIRE
+
+    (mask,) = model.generation[0]["logits_processor"]
+    scores = ScoreRow([0.5, 1.0], "cuda:0")
+    masked = mask(ScoreRow([5, 6], "cuda:0"), scores)
+    assert masked.device == scores.device
+    assert masked.values == [0.5, float("-inf")]
+    assert scores.values == [0.5, 1.0]
+
+
 @pytest.mark.parametrize(
     "output,limit", [([10, 11], 2), ([10, 9, 2], 128), ([2, 10, 11, 2], 128), ([10, 11, 2], 2)]
 )
