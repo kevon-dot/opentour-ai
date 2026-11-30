@@ -19,13 +19,13 @@ from pathlib import Path
 from opentour_training.evaluation.eve_capture_contract import (
     BASELINE,
     REPAIR,
-    VERSION,
     _need,
     check_receipt,
     check_request,
     messages,
 )
 from opentour_training.evaluation.eve_capture_contract import OUTPUT_RULE as OUTPUT_RULE
+from opentour_training.evaluation.eve_capture_contract import VERSION as VERSION
 from opentour_training.evaluation.eve_capture_contract import arm_change as arm_change
 from opentour_training.evaluation.eve_capture_contract import parse_output as parse_output
 from opentour_training.training import eve_sft as eve
@@ -120,7 +120,7 @@ def capture(request_path: Path, expected: str, model_dir: Path, output: Path) ->
     with torch.inference_mode():
         for case in request["cases"]:
             for arm in (BASELINE, REPAIR):
-                prompt = messages(case, arm)
+                prompt = messages(case, arm, version=request["version"])
                 encoded = eve.encode(tokenizer, prompt, generation=True)
                 maximum = request["max_new_tokens"]
                 _need(
@@ -139,7 +139,7 @@ def capture(request_path: Path, expected: str, model_dir: Path, output: Path) ->
                 )
     _need(_model_files(model_dir) == hashes, "capture_model_changed")
     receipt = {
-        "version": VERSION,
+        "version": request["version"],
         "request_sha256": expected,
         "base_files": hashes,
         "events": events,

@@ -12,6 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 from opentour_training.evaluation import eve_benchmark as eb
+from opentour_training.evaluation import eve_capture_contract as contract
 from opentour_training.evaluation import eve_scan_capture as assess
 from opentour_training.training import eve_dev_capture as capture
 from opentour_training.training import eve_model_pin as pin
@@ -249,8 +250,14 @@ def test_paired_cli_handoff_replay_and_private_scoring(
     assert progress == dict(state="captured", capture_digest=receipt["capture_digest"])
     assert output.stat().st_mode & 0o777 == 0o600
     assert len(inference) == 6
+    assert request(site)["version"] == receipt["version"] == contract.VERSION
     for base, repair in zip(inference[::2], inference[1::2], strict=True):
         assert base[1] == repair[1]
+        assert (
+            "Return bare JSON without Markdown, code fences, or surrounding prose."
+            in base[0]["content"]
+        )
+        assert "as a quoted JSON string, even if it is a number" in base[0]["content"]
         assert repair[0]["content"] == base[0]["content"] + "\n" + eve.GROUNDING_REPAIR
     assert capture.main() == 0 and json.loads(capsys.readouterr().out) == progress
     assert len(inference) == 6
@@ -276,6 +283,46 @@ def test_paired_cli_handoff_replay_and_private_scoring(
         )
     ] == [3, 3, 2, 1, 0, 2]
     assert "dev-0" not in json.dumps(result) and "Passage number" not in json.dumps(result)
+
+
+def test_legacy_manifest_request_and_capture_keep_historical_commitments(tmp_path, site, inference):
+    assert contract.arm_change(capture.BASELINE, 128, version=contract.LEGACY_VERSION) == (
+        "eve-greedy:f2334519f3acd10cca3336d5087ad084e354396cfe754facf51e5f11afcfda32"
+    )
+    assert contract.arm_change(capture.REPAIR, 128, version=contract.LEGACY_VERSION) == (
+        "eve-greedy:9ce29b5dc1c2005fcc568861e17e9411423060c18830a0b3c3486625207cae90"
+    )
+    body = deepcopy(dict(site.manifest.body))
+    for arm in (capture.BASELINE, capture.REPAIR):
+        body["arms"][arm]["change"] = contract.arm_change(
+            arm, MAXIMUM, version=contract.LEGACY_VERSION
+        )
+    site.manifest = eb.FrozenManifest(body, eb.digest(body))
+    req = request(site)
+    assert req["version"] == contract.LEGACY_VERSION
+    assert req["arm_config_digests"] == {
+        arm: eb.digest(config) for arm, config in body["arms"].items()
+    }
+    args = inputs(tmp_path, site)
+    capture.capture(*args)
+    receipt = json.loads(args[-1].read_bytes())
+    assert receipt["version"] == contract.LEGACY_VERSION
+    assert all("Return bare JSON" not in messages[0]["content"] for messages in inference)
+    assert grade(site, receipt)["verified"] == 3
+
+
+def test_mixed_arm_versions_hold_in_manifest_and_current_request(site):
+    body = deepcopy(dict(site.manifest.body))
+    body["arms"][capture.REPAIR]["change"] = contract.arm_change(
+        capture.REPAIR, MAXIMUM, version=contract.LEGACY_VERSION
+    )
+    mixed = request(site)
+    mixed["arm_config_digests"][capture.REPAIR] = eb.digest(body["arms"][capture.REPAIR])
+    with pytest.raises(ValueError, match="capture_arm_scope_mismatch"):
+        contract.check_request(mixed)
+    site.manifest = eb.FrozenManifest(body, eb.digest(body))
+    with pytest.raises(eb.BenchmarkError, match="capture_arm_scope_mismatch"):
+        request(site)
 
 
 @pytest.mark.parametrize(
@@ -335,8 +382,12 @@ def test_native_source_validation_runs_before_projection(site, change):
         "passage",
         "arm-order",
         "prompt",
+        "legacy-prompt",
+        "receipt-version",
         "token-digest",
         "unparseable",
+        "markdown",
+        "numeric-answer",
         "incomplete",
         "base-files",
         "tier",
@@ -377,10 +428,22 @@ def test_changed_or_unobserved_comparisons_hold(tmp_path, site, inference, chang
             events.reverse()
         elif change == "prompt":
             events[1]["prompt_digest"] = events[0]["prompt_digest"]
+        elif change == "legacy-prompt":
+            events[0]["prompt_digest"] = eve.digest(
+                capture.messages(
+                    request(site)["cases"][0], capture.BASELINE, version=contract.LEGACY_VERSION
+                )
+            )
+        elif change == "receipt-version":
+            receipt["version"] = contract.LEGACY_VERSION
         elif change == "token-digest":
             events[0]["token_ids_digest"] = "missing"
         elif change == "unparseable":
             events[0]["raw_response"] = "plain output cannot be silently graded"
+        elif change == "markdown":
+            events[0]["raw_response"] = "```json\n" + events[0]["raw_response"] + "\n```"
+        elif change == "numeric-answer":
+            events[0]["raw_response"] = '{"answer":7,"citations":["p0"],"abstained":false}'
         elif change == "incomplete":
             events.pop()
         else:
@@ -431,6 +494,9 @@ def test_abstentions_and_unknown_citations_are_observations():
     assert capture.parse_output('{"answer":"x","citations":["absent"],"abstained":false}')[
         "citations"
     ] == ["absent"]
+    assert (
+        capture.parse_output('{"answer":"7","citations":["p0"],"abstained":false}')["answer"] == "7"
+    )
     for raw in (
         "{}",
         '{"answer":"x","citations":[],"abstained":true}',

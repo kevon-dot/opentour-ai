@@ -164,6 +164,7 @@ def test_owner_command_freezes_exact_manifest_and_native_prepare_replays(setup, 
     assert capture.main(native_args) == 0
     wire = (s.location / "request.json").read_bytes()
     req = json.loads(wire)
+    assert req["version"] == entry.capture.VERSION
     assert req["scan"]["intake_revision"] == s.revision
     assert [row["case_id"] for row in req["cases"]] == manifest.body["development"]["case_ids"]
     assert b"PRIVATE-" not in wire
@@ -173,6 +174,47 @@ def test_owner_command_freezes_exact_manifest_and_native_prepare_replays(setup, 
         if row["split"] == "heldout"
     )
     assert s.site.ledger.reserve_calls == 0 and s.site.trainer.submissions == 0
+
+
+def test_replay_keeps_legacy_freeze_in_place_and_fresh_freeze_has_new_identity(
+    setup, monkeypatch, capsys
+):
+    s = setup
+    path = s.location / "manifest.json"
+    with monkeypatch.context() as prior:
+        prior.setattr(entry, "_freeze_version", lambda *_: entry.capture.LEGACY_VERSION)
+        assert entry.main(s.args) == 0
+    legacy = path.read_bytes()
+    old_manifest = entry.eb.manifest_from_json(json.loads(legacy))
+    capsys.readouterr()
+    assert entry.main(s.args) == 0 and path.read_bytes() == legacy
+    capsys.readouterr()
+    prepare = [
+        "prepare",
+        *s.args[: s.args.index("--source-revision")],
+        "--manifest-digest",
+        old_manifest.manifest_digest,
+        "--max-new-tokens",
+        "32",
+    ]
+    assert capture.main(prepare) == 0
+    request = s.location / "request.json"
+    assert json.loads(request.read_bytes())["version"] == entry.capture.LEGACY_VERSION
+    capsys.readouterr()
+    fresh = s.location.with_name("fresh-handoff")
+    fresh.mkdir(mode=0o700)
+    for name in ("authored-cases.reviewed.json", "benchmark-review.json"):
+        dest = fresh / name
+        dest.write_bytes((s.location / name).read_bytes())
+        dest.chmod(0o600)
+    s.args[s.args.index("--handoff-dir") + 1] = str(fresh)
+    assert entry.main(s.args) == 0
+    new_manifest = entry.eb.manifest_from_json(json.loads((fresh / "manifest.json").read_bytes()))
+    assert new_manifest.manifest_digest != old_manifest.manifest_digest
+    assert new_manifest.body["benchmark_id"] != old_manifest.body["benchmark_id"]
+    assert new_manifest.body["development"] == old_manifest.body["development"]
+    assert new_manifest.body["heldout"] == old_manifest.body["heldout"]
+    assert path.read_bytes() == legacy
 
 
 def test_frozen_reference_and_rubric_cannot_be_replaced(setup, capsys):

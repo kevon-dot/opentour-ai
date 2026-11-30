@@ -64,6 +64,20 @@ def _pinned_json(fd: int, name: str, expected: str) -> dict[str, Any]:
     return document
 
 
+def _freeze_version(handoff_fd: int, max_new_tokens: int) -> str:
+    try:
+        recorded = handoff._json(handoff_fd, "manifest.json")
+    except FileNotFoundError:
+        return capture.VERSION
+    arms = eb.manifest_from_json(recorded).arms
+    version = capture.arm_version(
+        arms[capture.BASELINE]["change"], arms[capture.REPAIR]["change"], max_new_tokens
+    )
+    if version is None:
+        raise eb.BenchmarkError("public_manifest_held")
+    return version
+
+
 def _project(
     rows: list[dict[str, Any]],
     authors: dict[str, dict[str, Any]],
@@ -180,8 +194,12 @@ def _run(args: argparse.Namespace, owner_fd: int, handoff_fd: int) -> eb.FrozenM
     )
     dev_cases, dev_key = _project(development, authors, "development", review["adjudicator"])
     held_cases, held_key = _project(protected, authors, "heldout", review["adjudicator"])
+    version = _freeze_version(handoff_fd, review["max_new_tokens"])
+    benchmark_binding = [before, scope["binding"], args.review_sha256]
+    if version != capture.LEGACY_VERSION:
+        benchmark_binding.append(version)
     manifest = eb.freeze_manifest(
-        benchmark_id=eb.digest([before, scope["binding"], args.review_sha256]),
+        benchmark_id=eb.digest(benchmark_binding),
         evidence_tier="generated",
         adjudicator_kind="public_rehearsal_operator",
         development_cases=dev_cases,
@@ -192,7 +210,7 @@ def _run(args: argparse.Namespace, owner_fd: int, handoff_fd: int) -> eb.FrozenM
         arms=[
             eb.ArmConfig(
                 arm,
-                capture.arm_change(arm, review["max_new_tokens"]),
+                capture.arm_change(arm, review["max_new_tokens"], version=version),
                 pin.BASE_REVISION,
                 revision,
                 review["retrieval_settings_id"],

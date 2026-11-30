@@ -8,29 +8,46 @@ from typing import Any
 
 from opentour_training.training import eve_model_pin as pin
 
-VERSION = "opentour.eve.development-capture.v1"
+LEGACY_VERSION = "opentour.eve.development-capture.v1"
+VERSION = "opentour.eve.development-capture.v2"
 BASELINE = "baseline"
 REPAIR = "simple_repair"
-OUTPUT_RULE = (
+_LEGACY_OUTPUT_RULE = (
     "Answer using only the supplied evidence. Return one JSON object with answer (text or null), "
     "citations (an array of supplied passage IDs), and abstained (true or false). "
     "When abstaining, set answer to null and citations to an empty array."
 )
+OUTPUT_RULE = (
+    _LEGACY_OUTPUT_RULE + " Return bare JSON without Markdown, code fences, or surrounding prose. "
+    "Write every non-null answer as a quoted JSON string, even if it is a number."
+)
+_OUTPUT_RULES = {LEGACY_VERSION: _LEGACY_OUTPUT_RULE, VERSION: OUTPUT_RULE}
 
 
-def arm_change(arm: str, max_new_tokens: int) -> str:
+def arm_change(arm: str, max_new_tokens: int, *, version: str = VERSION) -> str:
     """Identify the exact development inference condition for the pre-output freeze."""
     _need(arm in (BASELINE, REPAIR), "capture_arm_invalid")
+    _need(version in _OUTPUT_RULES, "capture_version_invalid")
     return "eve-greedy:" + pin.digest(
         [
-            VERSION,
-            OUTPUT_RULE,
+            version,
+            _OUTPUT_RULES[version],
             pin.GROUNDING_REPAIR if arm == REPAIR else "",
             max_new_tokens,
             "nf4-bfloat16",
             "system-user-evidence-json",
         ]
     )
+
+
+def arm_version(baseline_change: str, repair_change: str, max_new_tokens: int) -> str | None:
+    """Resolve both frozen arms to the same supported capture version."""
+    for version in _OUTPUT_RULES:
+        if baseline_change == arm_change(
+            BASELINE, max_new_tokens, version=version
+        ) and repair_change == arm_change(REPAIR, max_new_tokens, version=version):
+            return version
+    return None
 
 
 def _need(ok: object, code: str) -> None:
@@ -68,7 +85,8 @@ def check_request(request: Any) -> None:
         "capture_request_invalid",
     )
     _need(
-        request["version"] == VERSION and request["base_revision"] == pin.BASE_REVISION,
+        request["version"] in (LEGACY_VERSION, VERSION)
+        and request["base_revision"] == pin.BASE_REVISION,
         "capture_base_revision_mismatch",
     )
     scan = request["scan"]
@@ -96,6 +114,21 @@ def check_request(request: Any) -> None:
         type(request["max_new_tokens"]) is int and 1 <= request["max_new_tokens"] <= 256,
         "capture_token_limit_invalid",
     )
+    if request["version"] == VERSION:
+        # All these fields are ASCII, so the pin's canonical digest matches the manifest's.
+        expected = {
+            arm: "sha256:"
+            + pin.digest(
+                {
+                    "change": arm_change(arm, request["max_new_tokens"], version=VERSION),
+                    "served_revision": request["base_revision"],
+                    "source_snapshot_id": scan["source_revision"],
+                    "retrieval_settings_id": request["retrieval_settings_id"],
+                }
+            )
+            for arm in (BASELINE, REPAIR)
+        }
+        _need(configs == expected, "capture_arm_scope_mismatch")
     cases = request["cases"]
     _need(isinstance(cases, list) and 1 <= len(cases) <= 128, "capture_cases_invalid")
     seen = set()
@@ -126,12 +159,15 @@ def check_request(request: Any) -> None:
             passage_ids.add(item["id"])
 
 
-def messages(case: dict[str, Any], arm: str) -> list[dict[str, str]]:
+def messages(case: dict[str, Any], arm: str, *, version: str = VERSION) -> list[dict[str, str]]:
     _need(arm in (BASELINE, REPAIR), "capture_arm_invalid")
+    _need(version in _OUTPUT_RULES, "capture_version_invalid")
     context = json.dumps(
         case["passages"], sort_keys=True, ensure_ascii=False, separators=(",", ":")
     )
-    system = OUTPUT_RULE if arm == BASELINE else OUTPUT_RULE + "\n" + pin.GROUNDING_REPAIR
+    system = _OUTPUT_RULES[version]
+    if arm == REPAIR:
+        system += "\n" + pin.GROUNDING_REPAIR
     return [
         dict(role="system", content=system),
         dict(role="user", content=f"Evidence: {context}\nQuestion: {case['question']}"),
@@ -166,7 +202,7 @@ def parse_output(raw: str) -> dict[str, Any]:
 def check_receipt(request: dict[str, Any], expected: str, receipt: Any) -> None:
     _need(
         _object(receipt, {"version", "request_sha256", "base_files", "events", "capture_digest"})
-        and receipt["version"] == VERSION
+        and receipt["version"] == request["version"]
         and receipt["request_sha256"] == expected
         and receipt["base_files"] == {"model.safetensors": pin.BASE_SHA256, **pin.COMPANION_SHA256}
         and receipt["capture_digest"]
@@ -183,7 +219,8 @@ def check_receipt(request: dict[str, Any], expected: str, receipt: Any) -> None:
             _object(event, {"case_id", "arm", "prompt_digest", "token_ids_digest", "raw_response"})
             and event["case_id"] == case["case_id"]
             and event["arm"] == arm
-            and event["prompt_digest"] == pin.digest(messages(case, arm))
+            and event["prompt_digest"]
+            == pin.digest(messages(case, arm, version=request["version"]))
             and isinstance(event["token_ids_digest"], str)
             and re.fullmatch(r"[0-9a-f]{64}", event["token_ids_digest"])
             and isinstance(event["raw_response"], str),

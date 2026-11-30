@@ -107,9 +107,9 @@ def _prepare(
     arms = manifest.arms
     _need(set(arms) == {capture.BASELINE, capture.REPAIR}, "capture_arms_missing")
     baseline, repair = arms[capture.BASELINE], arms[capture.REPAIR]
+    version = capture.arm_version(baseline["change"], repair["change"], max_new_tokens)
     _need(
-        baseline["change"] == capture.arm_change(capture.BASELINE, max_new_tokens)
-        and repair["change"] == capture.arm_change(capture.REPAIR, max_new_tokens)
+        version is not None
         and baseline["retrieval_settings_id"] == repair["retrieval_settings_id"]
         and all(
             arm["source_snapshot_id"] == scan["source_revision"]
@@ -142,7 +142,7 @@ def _prepare(
         "capture_development_split_mismatch",
     )
     request = {
-        "version": capture.VERSION,
+        "version": version,
         "scan": scan,
         "base_revision": eve.BASE_REVISION,
         "manifest_digest": manifest.manifest_digest,
