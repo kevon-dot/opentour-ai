@@ -61,6 +61,11 @@ class Authority:
             raise ValueError("reservation_version_changed")
 
     @contextmanager
+    def source_effect(self, grant, *, required=True):
+        assert self.lock and grant is self.grant
+        yield
+
+    @contextmanager
     def current(self, scope, *, write):
         self.guards.append((scope.actor, write))
         if not self.active or scope not in (self.scope, replace(self.scope, actor="UREADER")):

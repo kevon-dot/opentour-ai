@@ -11,13 +11,14 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any
 
 import pytest
 from opentour_cell.pilot import autonomous_cycle as cycle
-from opentour_cell.pilot import repair_workflow, source_intake
+from opentour_cell.pilot import live_authority, repair_workflow, source_intake
+from opentour_cell.pilot.engagement_epochs import EngagementLedger
 from opentour_cell.pilot.learning_mandate import LearningMandates
 from opentour_cell.pilot.operating_point import canonical, digest
 from opentour_cell.pilot.training import LocalTrainingStore
@@ -468,3 +469,99 @@ def test_evolving_verified_watermark_admits_only_fresh_protected_data_on_same_ma
     assert c.run() == second and len(f.reads()) == 4
     watermarks(f, 445, 440)
     assert c.run()["state"] == "held" and c.ledger.inspect(c.mandate)["runs"] == 2
+
+
+@pytest.mark.parametrize("retire", ["never", "before-admission", "before-handoff"])
+def test_public_source_lease_fences_native_admission_and_handoff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, retire: str
+) -> None:
+    site = Customer(tmp_path)
+    monkeypatch.setattr(cycle, "PUBLIC_EVE_ENGAGEMENT", site.eng)
+    resource, lease = site.scope["trace_source"], "generated-public-lease"
+    native = EngagementLedger(site.owner)
+    native.record_engagement(
+        site.org,
+        site.eng,
+        lease_ref=lease,
+        authority_digest="5" * 64,
+        resources=(resource,),
+        lineage_ref="generated-lineage",
+        checkpoint=0,
+        budget_limit=0,
+    )
+    native.activate(site.org, site.eng)
+    guards = []
+
+    @contextmanager
+    def source_guard(directory, organization, workflow, *, connection_revision):
+        assert (directory, organization, workflow, connection_revision) == (
+            site.owner,
+            site.org,
+            site.scope["workflow"],
+            site.agreement["connection_revision"],
+        )
+        with native.pin():
+            native.live_gate(site.org, site.eng, resource, lease)
+            # The admission guard is entered below both native writers.
+            with closing(sqlite3.connect(site.owner / "training.sqlite3", timeout=0)) as reader:
+                with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+                    reader.execute("BEGIN IMMEDIATE")
+            if len(guards) % 2 == 0:
+                with closing(sqlite3.connect(site.ledger.path, timeout=0)) as reader:
+                    with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+                        reader.execute("BEGIN IMMEDIATE")
+            guards.append("entered")
+            yield
+            # On the first guard's exit another connection can see the committed source row.
+            with closing(sqlite3.connect(site.ledger.path)) as reader:
+                assert reader.execute("SELECT count(*) FROM runs").fetchone() == (1,)
+
+    monkeypatch.setattr(live_authority, "public_eve_source_guard", source_guard)
+    if retire == "before-admission":
+        acquire = site.connector.acquire_workplace
+
+        def acquire_then_retire(*args, **kwargs):
+            snapshot = acquire(*args, **kwargs)
+            native.retire(site.org, site.eng)
+            return snapshot
+
+        monkeypatch.setattr(site.connector, "acquire_workplace", acquire_then_retire)
+    elif retire == "before-handoff":
+        authorize = site.ledger.authorize_source
+
+        def authorize_then_retire(*args, **kwargs):
+            admission = authorize(*args, **kwargs)
+            native.retire(site.org, site.eng)
+            return admission
+
+        monkeypatch.setattr(site.ledger, "authorize_source", authorize_then_retire)
+
+    def admit():
+        store = LocalTrainingStore(site.owner / "training.sqlite3", site.org, existing_only=True)
+        return cycle._admit(
+            site.owner,
+            site.config,
+            store,
+            site.ledger,
+            site.scope,
+            site.owner / "connection.json",
+            site.connector,
+            site.agreement,
+        )
+
+    if retire == "never":
+        first = admit()
+        assert admit() == first
+        assert guards == ["entered"] * 4
+        assert site.connector.pulls == 1
+        assert len(list(site.owner.glob("cycle-discovered-*.json"))) == 1
+        assert len(list(site.owner.glob("cycle-source-learning-*.json"))) == 1
+    else:
+        with pytest.raises(ValueError, match="epoch_terminal"):
+            admit()
+        assert not list(site.owner.glob("cycle-discovered-*.json"))
+        assert not list(site.owner.glob("cycle-source-learning-*.json"))
+        assert guards == (["entered"] if retire == "before-handoff" else [])
+    usage = site.ledger.inspect(site.mandate, actor=site.delegate)
+    assert usage["runs"] == (0 if retire == "before-admission" else 1)
+    assert usage["rows"] == (0 if retire == "before-admission" else 18)

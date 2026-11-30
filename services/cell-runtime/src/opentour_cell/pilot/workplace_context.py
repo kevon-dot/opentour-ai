@@ -15,6 +15,7 @@ import tempfile
 import time
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
+from functools import partial
 from pathlib import Path
 from typing import Any, BinaryIO, NoReturn, cast
 from urllib.parse import urlsplit
@@ -24,7 +25,7 @@ from opentour_cell.pilot.operating_point import canonical, digest
 from opentour_cell.pilot.readout import MAX_MANIFEST_BYTES, ManifestError, parse_manifest
 from opentour_cell.pilot.simple_repair import RepairError, validate_features
 from opentour_cell.pilot.text_classifier import TrainingError
-from opentour_cell.pilot.training import LocalTrainingStore
+from opentour_cell.pilot.training import PUBLIC_EVE_ENGAGEMENT, LocalTrainingStore
 from opentour_cell.pilot.training_data import identifier
 
 Json = dict[str, Any]
@@ -638,7 +639,7 @@ def _snapshot(
     wire_hashes: Json,
     timing: Json,
     training: Path | None,
-    lease_guard: Callable[[], AbstractContextManager[None]],
+    lease_guard: Callable[[], AbstractContextManager[object]],
 ) -> Json:
     directory = store.path.parent
     hashes = {r: _sha(rows[r]) for r in ROLES}
@@ -760,7 +761,17 @@ def _snapshot(
 
 def _claim_lease(
     store: LocalTrainingStore, cfg: Json, acquire: bool
-) -> Callable[[], AbstractContextManager[None]]:
+) -> Callable[[], AbstractContextManager[object]]:
+    if cfg["scope"]["engagement"] == PUBLIC_EVE_ENGAGEMENT:
+        from opentour_cell.pilot.live_authority import public_eve_source_guard
+
+        return partial(
+            public_eve_source_guard,
+            store.path.parent,
+            cfg["scope"]["organization"],
+            cfg["scope"]["workflow"],
+            connection_revision=digest(cfg),
+        )
     if cfg["schema_version"] == COHORT_CONNECTION:
         # Older standalone connection documents keep their deployed behavior.
         from opentour_cell.pilot.cohort_lease import claim_workplace_connection

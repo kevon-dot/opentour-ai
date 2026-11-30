@@ -341,8 +341,17 @@ def private_environments() -> bool:
         return False
 
 
-def doctor(release: Path, meta: dict[str, Any], digests: dict[str, str]) -> list[str]:
+def doctor(
+    release: Path, meta: dict[str, Any], digests: dict[str, str], *, starting: bool = False
+) -> list[str]:
     held = []
+    slack_hold = (
+        "workspace_admin: connect the approved app via Socket Mode and bind its existing unit"
+    )
+    controller_hold = (
+        "engagement_custodians: verify issuer, ledger, source pair, mandate, reviewer "
+        "and Slack runtime"
+    )
     if platform.system() != "Linux" or not Path("/run/systemd/system").is_dir():
         held.append("host_custodian: Linux with a running systemd manager")
     if meta.get("platform_root_pin_bundled") is not True:
@@ -374,22 +383,21 @@ def doctor(release: Path, meta: dict[str, Any], digests: dict[str, str]) -> list
         )
     if not DATA.is_mount():
         held.append("host_custodian: mount the private persistent worker volume")
-    if not (DATA / "slack.json").is_file() or not approved_socket(release):
-        held.append(
-            "workspace_admin: connect the approved app via Socket Mode and bind its existing unit"
-        )
+    if not (DATA / "slack.json").is_file() or not (
+        socket_unit(SOCKET_BINDING) if starting else approved_socket(release)
+    ):
+        held.append(slack_hold)
     if not private_environments() or not (DATA / "cycle.json").is_file():
         held.append("source_custodian: stage the private site and cycle configuration")
     if not held:
         if not release.is_dir():
             held.append("installer: stage this release with opentour-pilot install")
-        else:
-            probe = controller_probe(release)
-            if probe.returncode:
-                held.append(
-                    "engagement_custodians: verify issuer, ledger, source pair, mandate, reviewer "
-                    "and Slack runtime"
-                )
+        elif starting and controller_probe(release, "--prepare-public-eve").returncode:
+            held.append(controller_hold)
+        elif starting and not approved_socket(release):
+            held.append(slack_hold)
+        elif controller_probe(release).returncode:
+            held.append(controller_hold)
     return held
 
 
@@ -580,7 +588,7 @@ def main() -> int:
                                 args.engagement,
                                 args.confirmed_owner_key_sha256,
                             )
-                        report["holds"] = doctor(release, meta, digests)
+                        report["holds"] = doctor(release, meta, digests, starting=True)
                         if not report["holds"]:
                             activate(release)
                             report["services"] = "active"

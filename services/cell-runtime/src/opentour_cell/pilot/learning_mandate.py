@@ -10,8 +10,8 @@ import re
 import sqlite3
 import stat
 import time
-from collections.abc import Iterator, Mapping
-from contextlib import contextmanager, nullcontext
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -740,7 +740,14 @@ class LearningMandates:
             "agreement_revision": spec["agreement_revision"],
         }
 
-    def authorize_source(self, mandate_id: str, request: Mapping[str, Any], *, actor: str) -> Json:
+    def authorize_source(
+        self,
+        mandate_id: str,
+        request: Mapping[str, Any],
+        *,
+        actor: str,
+        source_guard: Callable[[], AbstractContextManager[object]] | None = None,
+    ) -> Json:
         require(
             isinstance(request, Mapping)
             and SOURCE_KEYS <= request.keys() <= SOURCE_KEYS | {"organization", "engagement"},
@@ -753,7 +760,10 @@ class LearningMandates:
             "mandate_scope_mismatch",
         )
         req["fields"] = _list(req["fields"], 8)
-        with self._authorized_db() as db:
+        # Take the source pin after the native writers and keep it through commit.
+        with ExitStack() as effect, self._authorized_db() as db:
+            if source_guard is not None:
+                effect.enter_context(source_guard())
             row, spec = self._mandate(db, mandate_id)
             self._active(row, spec, actor)
             require(

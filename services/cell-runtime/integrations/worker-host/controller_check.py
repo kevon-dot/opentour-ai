@@ -1,11 +1,15 @@
 """Read current native enrollment as the service identity before activating the controller."""
 
+import io
 import json
 import os
 import re
 import sys
+from contextlib import redirect_stdout
+from datetime import datetime
 from importlib import metadata
 from pathlib import Path
+from typing import Any
 
 WORKER_DATA = Path("/var/lib/opentour-worker")
 
@@ -70,27 +74,131 @@ def pin_customer(directory: Path, engagement: str, fingerprint: str) -> dict[str
     }
 
 
+def prepare_public_eve(directory: Path, config: Any, policy: dict[str, Any]) -> Any:
+    """Compose the signed public setup on the worker, before granting cycle activation."""
+    from opentour_cell.pilot import eve_scan
+    from opentour_cell.pilot import learning_mandate as lm
+    from opentour_cell.pilot import learning_runs as lr
+    from opentour_cell.pilot.live_authority import enroll_public_eve_source
+    from opentour_cell.pilot.training import PUBLIC_EVE_ENGAGEMENT
+
+    actor = config.reviewer
+    grant = eve_scan.read_discovery_scope(
+        directory, config.organization, config.team, config.channel
+    )
+    if (
+        grant["engagement_id"] != PUBLIC_EVE_ENGAGEMENT
+        or grant["mandate_id"] != lm.PUBLIC_EVE_MANDATE
+        or grant["workflow"] != policy["workflow"]
+        or grant["workflow"] != config.live_workflow_ref
+        or grant["reviewer"] != actor
+        or policy["owner_id"] != actor
+        or policy["reviewer"] != actor
+    ):
+        raise ValueError("public_eve_setup_scope_changed")
+
+    # These normal native entries authenticate the current signed mandate and local owner.
+    tenant, workflow = grant["tenant"], grant["workflow"]
+    selection = directory / lr.PUBLIC_EVE_SELECTION
+    with redirect_stdout(io.StringIO()):
+        if lm.main(
+            [
+                "enroll-public-eve",
+                "--directory",
+                str(directory),
+                "--organization",
+                tenant,
+                "--engagement",
+                PUBLIC_EVE_ENGAGEMENT,
+                "--owner",
+                actor,
+            ]
+        ):
+            raise ValueError("public_eve_mandate_unavailable")
+        if not os.path.lexists(selection):
+            expiry = min(
+                policy["expires_at"], int(datetime.fromisoformat(grant["not_after"]).timestamp())
+            )
+            if lr.main(
+                [
+                    "authorize",
+                    "--selection",
+                    str(selection),
+                    "--tenant",
+                    tenant,
+                    "--owner",
+                    actor,
+                    "--actor",
+                    actor,
+                    "--role",
+                    "owner",
+                    "--channel",
+                    "slack",
+                    "--client",
+                    config.app,
+                    "--workflow",
+                    workflow,
+                    "--mandate",
+                    lm.PUBLIC_EVE_MANDATE,
+                    "--grant-ref",
+                    "public-eve-slack-owner",
+                    "--expires-at",
+                    str(expiry),
+                    "--permission",
+                    "read",
+                    "--permission",
+                    "start",
+                    "--permission",
+                    "cancel",
+                ]
+            ):
+                raise ValueError("public_eve_slack_selection_unavailable")
+
+    if lr.LearningSelection.read(selection).client != config.app:
+        raise ValueError("public_eve_slack_selection_unavailable")
+    scan = eve_scan.EveScanService(directory, tenant, config.team, config.channel)
+    # Release the existing reader guard before the independent source enrollment takes a writer.
+    with scan.current(actor, write=False) as current:
+        if current["workflow"] != workflow or not current["can_control"]:
+            raise ValueError("public_eve_setup_scope_changed")
+    enroll_public_eve_source(directory, tenant, workflow)
+    return scan
+
+
 def check() -> None:
     release = Path(__file__).resolve().parents[2]
     runtime(release)
-    if sys.argv[1:] == ["--runtime"]:
+    args = sys.argv[1:]
+    if args == ["--runtime"]:
         return
     sys.path.insert(0, str(release / "opentour-slack.pyz"))
     directory = WORKER_DATA
-    if sys.argv[1:2] == ["--pin-customer"]:
+    if args[:1] == ["--pin-customer"]:
         if len(sys.argv) != 4 or os.getuid() == 0:
             raise ValueError("worker_enrolment_required")
         print(json.dumps(pin_customer(directory, sys.argv[2], sys.argv[3]), sort_keys=True))
         return
+    preparing = args == ["--prepare-public-eve"]
+    if (args and not preparing) or (preparing and os.getuid() == 0):
+        raise ValueError("worker_enrolment_required")
+
     from opentour_cell.pilot import autonomous_cycle, eve_scan, signed_records
+    from opentour_cell.pilot import learning_mandate as lm
     from opentour_cell.pilot.intake_mcp import IntakePrincipal
     from opentour_cell.pilot.live_authority import PrivateLiveAuthority
     from opentour_cell.pilot.repair_workflow import _private_json
     from opentour_cell.pilot.slack_adapter import Settings
+    from opentour_cell.pilot.training import PUBLIC_EVE_ENGAGEMENT
     from slack_sdk.version import __version__
 
     if __version__ != "3.47.0":
         raise ValueError("unsupported_slack_sdk")
+    if signed_records.APPROVED_ROOT_PIN_SHA256 is None:
+        raise ValueError("unapproved_root")
+    pin, _ = signed_records._load_root_pin()
+    public_site = pin.registry_id == lm.PUBLIC_EVE_REGISTRY
+    if preparing and not public_site:
+        return
     config = Settings.load(directory / "slack.json")
     if (
         config.directory != directory
@@ -101,19 +209,25 @@ def check() -> None:
     role = config.permission(actor, "review")
     if "inspect" not in role["roles"] or role["aggregate"] is not True:
         raise ValueError("reviewer_unavailable")
-    if signed_records.APPROVED_ROOT_PIN_SHA256 is None:
-        raise ValueError("unapproved_root")
-    scan = eve_scan.open_eve_scan_service(
-        directory, config.organization, config.team, config.channel
-    )
-    if scan is None:
+    if not os.path.lexists(directory / eve_scan.DISCOVERY_FILE):
         raise ValueError("scan_enrollment_missing")
+    if preparing:
+        policy, _ = lm._public_eve_policy(directory, config.organization, PUBLIC_EVE_ENGAGEMENT)
+        scan = prepare_public_eve(directory, config, policy)
+    else:
+        scan = eve_scan.EveScanService(
+            directory, config.organization, config.team, config.channel, existing_only=public_site
+        )
+        if not public_site:
+            scan.status(actor)
     principal = IntakePrincipal(config.organization, actor, "slack")
-    scan.status(actor)  # Persist the EVE route fence before the installed cycle can run.
     with scan.current(actor, write=False) as grant:
         workflow = grant["workflow"]
         if not grant["can_control"] or grant["reviewer"] != actor:
             raise ValueError("scan_not_authorized")
+        if public_site and not preparing:
+            with scan.read_db() as db:
+                scan.existing_row(db, grant["binding"])
         with PrivateLiveAuthority(directory, config.organization, workflow).guard(
             principal, workflow
         ) as scope:
@@ -131,6 +245,8 @@ def check() -> None:
         or agreement["connection_revision"] != grant["connection_revision"]
     ):
         raise ValueError("cycle_not_bound")
+    if preparing:
+        scan.status(actor)  # Create the EVE route fence only during checked startup.
 
 
 if __name__ == "__main__":

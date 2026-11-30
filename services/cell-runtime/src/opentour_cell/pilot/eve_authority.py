@@ -10,6 +10,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -217,6 +218,29 @@ def _require_public_intake(directory: Path, spec: fd.Json, revision: object) -> 
         raise ValueError("eve_authenticated_public_intake_changed")
 
 
+@contextmanager
+def _public_fit_source(directory: Path, spec: fd.Json) -> Iterator[None]:
+    from opentour_cell.pilot.live_authority import public_eve_source_guard
+
+    with public_eve_source_guard(directory, spec["tenant"], spec["workflow"]) as source:
+        if (source["dataset_ref"], source["dataset_revision"]) != (
+            spec["dataset"],
+            spec["dataset_revision"],
+        ):
+            raise ValueError("eve_public_fit_source_changed")
+        if spec["deadline"] > source["expires_at"]:
+            raise ValueError("eve_public_fit_source_expiry")
+        yield
+
+
+@contextmanager
+def _public_reservation_source(directory: Path, record: fd.Json) -> Iterator[None]:
+    grant = _signed_grant(directory)
+    _check_record(grant, record["execution_id"], record)
+    with _public_fit_source(directory, grant.spec):
+        yield
+
+
 class EveAuthority:
     def __init__(self, directory: Path, organization: str, workspace: str, channel: str) -> None:
         self.directory = directory
@@ -268,14 +292,23 @@ class EveAuthority:
             )
             scanner.check_proposal(grant.spec, claim=claim)
 
+    @contextmanager
+    def source_effect(self, grant: Grant, *, required: bool = True) -> Iterator[None]:
+        """Hold source authority across a productive operation under the training guard."""
+        if not required or grant.spec["engagement_id"] != PUBLIC_EVE_ENGAGEMENT:
+            yield
+            return
+        with _public_fit_source(self.directory, grant.spec):
+            self._reservation(grant, read_only=True, require_current_intake=True)
+            yield
+
     def proposed_run(self, grant: Grant) -> str | None:
         """Project a current scanner-bound reservation without claiming it."""
-        if grant.spec["engagement_id"] == PUBLIC_EVE_ENGAGEMENT:
-            self._reservation(grant, read_only=True, require_current_intake=True)
-        if "scan_generation" not in grant.spec:
-            return None
-        self._check_scan(grant, claim=False)
-        return run_ref(grant.reservation_ref, grant.spec)
+        with self.source_effect(grant):
+            if "scan_generation" not in grant.spec:
+                return None
+            self._check_scan(grant, claim=False)
+            return run_ref(grant.reservation_ref, grant.spec)
 
     def claim(self, grant: Grant, *, pending_admission: bool = True) -> None:
         """Claim one already charged execution after the Slack HMAC has been verified."""
@@ -520,6 +553,11 @@ def reservation_dispatcher(
         or dispatcher.mandates.scope != ledger.mandates.scope
     ):
         raise lr.LedgerHold("fit_intent_requires_reconciliation")
+    if request.engagement == PUBLIC_EVE_ENGAGEMENT:
+        ledger = MandateFitLedger(
+            ledger.mandates,
+            reserve_guard=partial(_public_reservation_source, ledger.mandates.directory),
+        )
     checked = _EveReservationDispatcher(
         ledger=ledger,
         mandates=dispatcher.mandates,
@@ -595,8 +633,9 @@ def renew_host_permit(directory: Path, organization: str) -> None:
             EveLearningService(authority, exchange, directory, spec["channel"]).verify_start(
                 scope, grant.plan_ref, job["approval_key"], digest(grant.spec)
             )
-            authority.acknowledge(grant, job, finished=False)
-            exchange.renew(grant.reservation_ref, digest(grant.spec))
+            with authority.source_effect(grant):
+                authority.acknowledge(grant, job, finished=False)
+                exchange.renew(grant.reservation_ref, digest(grant.spec))
     except (KeyError, TypeError, OSError, ValueError, sqlite3.Error, PilotRecordRefused):
         # The last permit expires without reauthorizing an uncertain fit.
         return

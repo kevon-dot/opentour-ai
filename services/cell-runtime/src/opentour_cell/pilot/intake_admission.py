@@ -33,6 +33,7 @@ from opentour_cell.pilot.intake_mcp import (
     parse_intake,
     require_ref,
 )
+from opentour_cell.pilot.training import PUBLIC_EVE_ENGAGEMENT
 
 MAX_RUNS = 1_000
 MAX_REQUEST_KEYS = 10_000
@@ -292,6 +293,24 @@ class DurableIntake:
             )
         with _intake_db(self.path, write=write) as db:
             yield db
+
+    def enroll_public_eve_workflow(self, tenant: str, workflow: str, resource: str) -> None:
+        """Record the exact identity after the installed public source authority verifies it."""
+        tenant, workflow, resource = map(require_ref, (tenant, workflow, resource))
+        creation = "public-eve-source-" + _hash((tenant, workflow))[:48]
+        identity = (tenant, creation, workflow, resource, PUBLIC_EVE_ENGAGEMENT)
+        with self._db() as db:
+            rows = db.execute(
+                "SELECT tenant,creation_ref,workflow_ref,resource,epoch FROM intake_workflows "
+                "WHERE tenant=? AND (creation_ref=? OR workflow_ref=?)",
+                (tenant, creation, workflow),
+            ).fetchall()
+            if rows:
+                _require(
+                    len(rows) == 1 and tuple(rows[0]) == identity, "public_eve_workflow_conflict"
+                )
+                return
+            db.execute("INSERT INTO intake_workflows VALUES (?,?,?,?,?)", identity)
 
     def discover_sources(
         self, actor: IntakePrincipal, *, limit: int, cursor: str | None

@@ -19,14 +19,97 @@ from opentour_cell.pilot.live_authority import (
     SELECTION_SCHEMA,
     LocalLiveIntake,
     PrivateLiveAuthority,
+    enroll_public_eve_source,
+    public_eve_source_guard,
 )
 from opentour_cell.pilot.live_evidence import LiveEvidence, _canonical, binding_candidate
 from opentour_cell.pilot.mcp import PROTOCOL_VERSION
-from opentour_cell.pilot.training import LocalTrainingStore
+from opentour_cell.pilot.training import PUBLIC_EVE_ENGAGEMENT, LocalTrainingStore
 from test_intake_mcp import STARTER, _mandate, _starter_only, _write_private
 from test_live_evidence import DECISION, OUTCOME
 
 KEY = bytes.fromhex("6a" * 32)
+
+
+def test_public_eve_source_enrollment_records_one_read_only_lease(tmp_path, monkeypatch):
+    from opentour_cell.pilot import eve_public_source
+
+    directory = tmp_path.resolve()
+    directory.chmod(0o700)
+    tenant, workflow, reviewer = "public-pilot", "public-reviewed-workflow", "U123OWNER"
+    LocalTrainingStore.for_public_eve_enrollment(directory / "training.sqlite3", tenant)
+    body = {
+        "schema_version": SCHEMA,
+        "tenant": tenant,
+        "workflow_ref": workflow,
+        "engagement_epoch": PUBLIC_EVE_ENGAGEMENT,
+        "dataset_ref": "public-dataset",
+        "dataset_revision": "b" * 64,
+        "custodian": reviewer,
+        "expires_at": int(time.time()) + 3600,
+        "state": "current",
+        "engagement_ledger_required": True,
+        "actors": {reviewer: ["inspect"]},
+        "grants": [
+            {
+                "resource": "public-trace",
+                "kind": "decision",
+                "revision": "a" * 64,
+                "source_revision": "c" * 64,
+                "deciding_namespace": "public-trace-namespace",
+                "checkpoint": 0,
+                "lease_ref": "public-source-lease",
+                "verifier": None,
+            }
+        ],
+    }
+
+    def projected_source(path, org, selected_workflow, *, connection_revision=None):
+        assert (path, org, selected_workflow) == (directory, tenant, workflow)
+        assert connection_revision in (None, "expected-connection")
+        return body
+
+    monkeypatch.setattr(eve_public_source, "public_source_grant", projected_source)
+    owner = IntakePrincipal(tenant, reviewer, "slack")
+    authority = PrivateLiveAuthority(directory, tenant, workflow)
+    with pytest.raises(IntakeError), authority.guard(owner, workflow):
+        pytest.fail("a missing enrollment cannot admit an inspection")
+    with pytest.raises(IntakeError), public_eve_source_guard(directory, tenant, workflow):
+        pytest.fail("a missing lease cannot dispatch a source read")
+
+    for _ in range(2):
+        enroll_public_eve_source(directory, tenant, workflow)
+    with authority.guard(owner, workflow) as scope:
+        assert scope.dataset_ref == "public-dataset" and scope.can_inspect
+        assert not (scope.can_ingest or scope.can_bind or scope.can_verify or scope.can_nominate)
+    with public_eve_source_guard(directory, tenant, workflow) as approved:
+        assert approved == body
+    assert not (directory / "live-authority-key.json").exists()
+    with sqlite3.connect(directory / "intake.sqlite3") as db:
+        assert db.execute("SELECT workflow_ref,epoch FROM intake_workflows").fetchall() == [
+            (workflow, PUBLIC_EVE_ENGAGEMENT)
+        ]
+        assert db.execute("SELECT COUNT(*) FROM intake_runs").fetchone() == (0,)
+
+    for actor in (
+        IntakePrincipal(tenant, "U999OTHER", "slack"),
+        IntakePrincipal(tenant, reviewer, "intake"),
+    ):
+        with pytest.raises(IntakeError), authority.guard(actor, workflow):
+            pytest.fail("only the approved Slack reviewer may inspect")
+
+    body["expires_at"] += 60
+    with pytest.raises(IntakeError), public_eve_source_guard(directory, tenant, workflow):
+        pytest.fail("a changed authority must not reuse the enrolled lease")
+    body["expires_at"] -= 60
+    ledger = EngagementLedger(directory, existing_only=True)
+    ledger.retire(tenant, PUBLIC_EVE_ENGAGEMENT)
+    with pytest.raises(IntakeError), authority.guard(owner, workflow):
+        pytest.fail("a retired epoch must hold")
+    with pytest.raises(IntakeError):
+        enroll_public_eve_source(directory, tenant, workflow)
+    with pytest.raises(IntakeError), public_eve_source_guard(directory, tenant, workflow):
+        pytest.fail("a retired source lease cannot dispatch a source read")
 
 
 def _historical_selection(path):

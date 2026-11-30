@@ -121,7 +121,13 @@ def test_first_start_pins_as_worker_and_reports_any_remaining_holds(
     monkeypatch.setattr(launcher, "stage", lambda *a: None)
     monkeypatch.setattr(launcher, "runtime_ready", lambda _: True)
     monkeypatch.setattr(launcher, "venv_ready", lambda _: True)
-    monkeypatch.setattr(launcher, "doctor", lambda *_: ["generated remaining site hold"])
+
+    def doctor(release, metadata, digests, *, starting):
+        assert starting is True
+        assert release == kit.tmp / "generated-release" and metadata is meta and digests == {}
+        return ["generated remaining site hold"]
+
+    monkeypatch.setattr(launcher, "doctor", doctor)
     meta = {"source_commit": "d" * 40, "platform_root_pin_bundled": True}
     files = {(launcher.HOST / "runtime-sha256.json").as_posix(): b"{}"}
     monkeypatch.setattr(launcher, "package", lambda _: ("generated-release", meta, files))

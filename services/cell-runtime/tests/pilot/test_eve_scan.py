@@ -357,6 +357,14 @@ def public_freeze_scan(tmp_path, kit, monkeypatch):  # noqa: F811
         yield live
 
     monkeypatch.setattr(live_authority.PrivateLiveAuthority, "guard", guard)
+
+    @contextmanager
+    def source_guard(directory, organization, workflow, *, connection_revision):
+        assert directory == site.directory and organization == site.tenant
+        assert workflow == WORKFLOW and connection_revision == spec["connection_revision"]
+        yield
+
+    monkeypatch.setattr(live_authority, "public_eve_source_guard", source_guard)
     click("start_scan")
     current = scanner.tick(site.directory / "cycle.json", 300)
     assert current["state"] == "watching" and current["source_revision"] == source_revision
