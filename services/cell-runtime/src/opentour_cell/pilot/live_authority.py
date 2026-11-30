@@ -11,7 +11,7 @@ import re
 import sqlite3
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -36,7 +36,7 @@ from opentour_cell.pilot.live_evidence import (
 )
 from opentour_cell.pilot.onboarding_mcp import _read_private
 from opentour_cell.pilot.receipt_recovery import _has_table, _open_db
-from opentour_cell.pilot.training import LocalTrainingStore
+from opentour_cell.pilot.training import PUBLIC_EVE_ENGAGEMENT, LocalTrainingStore
 from opentour_cell.pilot.workflow_benchmarks import BenchmarkScope, WorkflowBenchmarks
 
 SCHEMA = "opentour.pilot.live-authority.v1"
@@ -65,6 +65,81 @@ _ROLES = {"inspect", "intake", "custodian", "verify", "workflow_owner"}
 def _require(value: object) -> None:
     if not value:
         raise IntakeError("live_evidence_unavailable")
+
+
+def _public_eve_document(
+    directory: Path, tenant: str, workflow: str, *, connection_revision: str | None = None
+) -> dict[str, Any]:
+    from opentour_cell.pilot.eve_public_source import public_source_grant
+
+    try:
+        return public_source_grant(
+            directory, tenant, workflow, connection_revision=connection_revision
+        )
+    except (OSError, ValueError, KeyError, sqlite3.Error) as error:
+        raise IntakeError("public_eve_source_authority_unavailable") from error
+
+
+def _require_admitted_workflow(
+    directory: Path, tenant: str, workflow: str, epoch: str, public_resource: str | None = None
+) -> None:
+    with _open_db(directory / "intake.sqlite3") as db:
+        _require(db is not None)
+        assert db is not None
+        existing = db.execute(
+            "SELECT epoch,resource FROM intake_workflows WHERE tenant=? AND workflow_ref=?",
+            (tenant, workflow),
+        ).fetchone()
+        if existing is not None:
+            _require(
+                existing[0] == epoch and (public_resource is None or existing[1] == public_resource)
+            )
+            return
+        _require(public_resource is None and _has_table(db, "intake_benchmark_admissions"))
+        historical = db.execute(
+            "SELECT 1 FROM intake_benchmark_admissions b JOIN intake_runs r "
+            "USING(tenant,run_ref,workflow_ref) "
+            "WHERE b.tenant=? AND b.workflow_ref=? AND b.epoch=? "
+            "AND json_type(r.request,'$.pair_ref')='text' LIMIT 1",
+            (tenant, workflow, epoch),
+        ).fetchone()
+        _require(
+            historical is not None
+            and WorkflowBenchmarks(directory).observed_workflow(
+                BenchmarkScope(tenant, epoch, workflow)
+            )
+        )
+
+
+@contextmanager
+def public_eve_source_guard(
+    directory: Path, organization: str, workflow: str, *, connection_revision: str | None = None
+) -> Iterator[dict[str, Any]]:
+    """Fence a source effect under the caller's existing native training engagement guard."""
+    with ExitStack() as stack:
+        try:
+            ledger = EngagementLedger(directory, existing_only=True)
+            stack.enter_context(ledger.pin())
+            body = _public_eve_document(
+                directory, organization, workflow, connection_revision=connection_revision
+            )
+            grant = FeedGrant(**body["grants"][0])
+            _require_admitted_workflow(
+                directory, organization, workflow, PUBLIC_EVE_ENGAGEMENT, grant.resource
+            )
+            checkpoint = ledger.live_gate(
+                organization,
+                PUBLIC_EVE_ENGAGEMENT,
+                grant.resource,
+                grant.lease_ref,
+                authority_digest=_digest(body),
+            )
+            _require(checkpoint == grant.checkpoint)
+        except IntakeError:
+            raise
+        except (OSError, sqlite3.Error, ValueError) as error:
+            raise IntakeError("engagement_epoch_hold") from error
+        yield body
 
 
 class PrivateLiveAuthority:
@@ -98,7 +173,9 @@ class PrivateLiveAuthority:
         _require(directory.is_absolute() and directory.resolve(strict=True) == directory)
         self.path = directory / f"live-authority-{workflow_ref}.json"
 
-    def _document(self) -> dict[str, Any]:
+    def _document(self, *, engagement: str | None = None) -> dict[str, Any]:
+        if engagement == PUBLIC_EVE_ENGAGEMENT:
+            return _public_eve_document(self.directory, self.tenant, self.workflow_ref)
         keys = _read_private(self.directory / "live-authority-key.json", 4096)
         envelope = _read_private(self.path, 32768)
         _require(set(keys) == {"key"} and set(envelope) == {"grant", "seal_sha256"})
@@ -175,13 +252,22 @@ class PrivateLiveAuthority:
         with write access to the directory can mint or alter a grant (though one without the
         requirement is refused), and could also replace the ledger itself.
         """
-        body = self._document()
+        body = self._document(engagement=scope.engagement_epoch)
         _require(_digest(body) == scope.authority_revision)
         try:
             ledger = EngagementLedger(self.directory, existing_only=True)
+            constraints = (
+                {"authority_digest": scope.authority_revision}
+                if scope.engagement_epoch == PUBLIC_EVE_ENGAGEMENT
+                else {}
+            )
             for grant in scope.grants:
                 checkpoint = ledger.live_gate(
-                    scope.tenant, scope.engagement_epoch, grant.resource, grant.lease_ref
+                    scope.tenant,
+                    scope.engagement_epoch,
+                    grant.resource,
+                    grant.lease_ref,
+                    **constraints,
                 )
                 if grant.checkpoint < checkpoint:
                     raise ValueError("source_checkpoint_mismatch")
@@ -196,35 +282,21 @@ class PrivateLiveAuthority:
             self.directory / "training.sqlite3", self.tenant, existing_only=True
         )
         with training.engagement_guard(read_only=True):
-            body = self._document()
-            _require(body["engagement_epoch"] == training.engagement_id)
+            engagement = training.engagement_id
+            public_eve = engagement == PUBLIC_EVE_ENGAGEMENT
+            _require(not public_eve or actor.role == "slack")
+            body = self._document(engagement=engagement)
+            _require(body["engagement_epoch"] == engagement)
             roles = body["actors"].get(actor.actor, [])
             _require(bool(roles))
             # Check admitted identity separately from the signed live permissions.
-            with _open_db(self.directory / "intake.sqlite3") as db:
-                _require(db is not None)
-                assert db is not None
-                existing = db.execute(
-                    "SELECT epoch FROM intake_workflows WHERE tenant=? AND workflow_ref=?",
-                    (self.tenant, self.workflow_ref),
-                ).fetchone()
-                if existing is not None:
-                    _require(existing[0] == body["engagement_epoch"])
-                else:
-                    _require(_has_table(db, "intake_benchmark_admissions"))
-                    historical = db.execute(
-                        "SELECT 1 FROM intake_benchmark_admissions b JOIN intake_runs r "
-                        "USING(tenant,run_ref,workflow_ref) "
-                        "WHERE b.tenant=? AND b.workflow_ref=? AND b.epoch=? "
-                        "AND json_type(r.request,'$.pair_ref')='text' LIMIT 1",
-                        (self.tenant, workflow_ref, body["engagement_epoch"]),
-                    ).fetchone()
-                    _require(
-                        historical is not None
-                        and WorkflowBenchmarks(self.directory).observed_workflow(
-                            BenchmarkScope(self.tenant, body["engagement_epoch"], workflow_ref)
-                        )
-                    )
+            _require_admitted_workflow(
+                self.directory,
+                self.tenant,
+                workflow_ref,
+                engagement,
+                body["grants"][0]["resource"] if public_eve else None,
+            )
             scope = LiveScope(
                 self.tenant,
                 self.workflow_ref,
@@ -242,9 +314,43 @@ class PrivateLiveAuthority:
                 "verify" in roles and actor.role == "slack",
                 "workflow_owner" in roles and actor.role == "slack",
             )
-            self.engagement_gate(scope)
-            yield scope
-            _require(self._document() == body)
+            pin = (
+                EngagementLedger(self.directory, existing_only=True).pin()
+                if public_eve
+                else nullcontext()
+            )
+            with pin:
+                self.engagement_gate(scope)
+                yield scope
+                _require(self._document(engagement=engagement) == body)
+
+
+def enroll_public_eve_source(directory: Path, organization: str, workflow: str) -> None:
+    """Enroll one signed, read-only public source through the native stores."""
+    authority = PrivateLiveAuthority(directory, organization, workflow)
+    training = LocalTrainingStore(directory / "training.sqlite3", organization, existing_only=True)
+    engagement = PUBLIC_EVE_ENGAGEMENT
+    with training.engagement_guard(engagement_id=engagement):
+        body = authority._document(engagement=engagement)
+        grant = FeedGrant(**body["grants"][0])
+        intake = DurableIntake(directory, LocalLiveIntake(authority, body["custodian"]))
+        ledger = EngagementLedger(directory)
+        with ledger.pin(exclusive=True):
+            _require(authority._document(engagement=engagement) == body)
+            recorded = ledger.record_engagement(
+                organization,
+                engagement,
+                lease_ref=grant.lease_ref,
+                authority_digest=_digest(body),
+                resources=(grant.resource,),
+                lineage_ref=grant.source_revision,
+                checkpoint=grant.checkpoint,
+                budget_limit=0,
+            )
+            _require(recorded.state in {"recorded", "active"})
+            intake.enroll_public_eve_workflow(organization, workflow, grant.resource)
+            _require(authority._document(engagement=engagement) == body)
+            ledger.activate(organization, engagement)
 
 
 class LocalLiveIntake:

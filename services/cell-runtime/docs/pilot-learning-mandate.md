@@ -46,3 +46,47 @@ python -I -S -B opentour-slack.pyz learning-mandate reauthorize --directory /pri
 ```
 
 To keep the workflow manual, set `mode` to `manual`. To authorize automatic evaluation and rules alone, keep `mode` as `autonomous`, use `["inspect","evaluate"]`, set `profile` to null, omit `model_fields` and set every model fit/time cap to 0. Both modes preserve human release approval.
+
+## One paid public EVE training rehearsal
+
+Use a private installation for `public-eve-rehearsal`. Install the reviewed
+worker with the dedicated `public-eve-rehearsal-training-issuers` root pin and
+locally pin the independently confirmed owner key for that engagement.
+The two off-worker keys sign an ES256 envelope for
+`opentour.pilot.spend-mandate.v1`. Stage it at `eve-standing-mandate.json`
+alongside `pilot-issuer-registry.json` in the operator-owned private directory.
+Both files must be regular mode-0600 files with one hard link.
+
+The standing payload fields are `profile_version` (`1.0`), `kind`
+(`eve_public_training_standing_mandate`), `tenant`, `engagement_id`,
+`issued_at`, `not_after`, `currency` (`USD`), `model_route`
+(`local_open_weight`), `model_revision`
+(`b4965c4acbb27299078e4f97171530644fcc839f`), and `mandate`. The mandate
+contains the normal private native scope, with `mandate_id`
+`public-eve-training-once` and `profile` `eve-24b-qlora`. Bind the public
+trace and correction sources, exact workflow, fields and agreement revision.
+Use the owner as Slack reviewer and distinct worker and trainer identities.
+Set one fit, a positive cap up to 1,000 USD cents, and positive per-fit and
+cumulative seconds up to 14,400. Keep the mandate expiry inside the current
+signed policy window and its seven-day issuer registry.
+
+```sh
+pilot-venv/bin/python -I -B opentour-slack.pyz learning-mandate enroll-public-eve \
+  --directory "$PILOT_DIRECTORY" --organization "$PILOT_ORGANIZATION" \
+  --engagement public-eve-rehearsal --owner "$PILOT_OWNER"
+```
+
+This verifies the signed policy before initializing a fresh named site or
+enrolling the mandate. A foreign training store holds. Read the same
+`learning-mandate status` command for `public-eve-training-once`. Restart
+reuses the exact signed policy and native mandate revision. Withdrawal is
+permanent for this rehearsal. Its enrollment pins the native database files
+in the existing separate trust state, so recreating the stores holds.
+The same trust state records withdrawal, the exact paid reservation and its
+execution revision. An older in-place database restore cannot reopen a
+withdrawn mandate or repeat the fit. A missing or older native execution
+holds for reconciliation, including an interrupted write between the stores.
+Use the separate signed exact-fit reservation,
+provider cutoff and real private Slack **Approve and train** action for the
+single fit. This installation authorizes training only. It leaves the release
+recipient, release approval requests and Zapier delivery disabled.

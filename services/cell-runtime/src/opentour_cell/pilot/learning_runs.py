@@ -33,13 +33,13 @@ from time import monotonic
 from typing import Any, Protocol
 
 from opentour_cell.pilot.intake_mcp import REF_PATTERN
-from opentour_cell.pilot.learning_mandate import LearningMandates, MandateError
+from opentour_cell.pilot.learning_mandate import PUBLIC_EVE_MANDATE, LearningMandates, MandateError
 from opentour_cell.pilot.mcp import tool_error, tool_result
 from opentour_cell.pilot.onboarding_mcp import _read_private
 from opentour_cell.pilot.operating_point import canonical, digest
 from opentour_cell.pilot.readout import ManifestError
 from opentour_cell.pilot.text_classifier import TrainingError
-from opentour_cell.pilot.training import LocalTrainingStore
+from opentour_cell.pilot.training import PUBLIC_EVE_ENGAGEMENT, LocalTrainingStore
 
 Json = dict[str, Any]
 
@@ -50,6 +50,7 @@ PLAN_SCHEMA = "opentour.pilot.learning-plan.v1"
 GRANT_PURPOSE = "learning_run_control"
 KEY_FILE = "learning-run-key.json"
 SCHEDULE_SELECTION = "learning-run-schedule.json"
+PUBLIC_EVE_SELECTION = "eve-learning-selection.json"
 DATABASE = "learning-runs.sqlite3"
 RELEASE_AUTHORITY = "separate_exact_version_approval_required"
 
@@ -1640,17 +1641,29 @@ class LearningSelection:
             data = _read_private(path, MAX_RECORD_BYTES)
         except (OSError, RuntimeError, ManifestError, TrainingError) as error:
             raise LearningRunError(code) from error
+        return cls.from_document(path, data)
+
+    @classmethod
+    def from_document(cls, path: Path, data: Json) -> LearningSelection:
+        code = "private_learning_selection_required"
         _need(
             set(data) == {"schema_version", *cls.__dataclass_fields__}
             and data["schema_version"] == SELECTION_SCHEMA,
             code,
         )
         values = {name: _ref(data[name], code) for name in cls.__dataclass_fields__}
+        public_eve = (
+            path.name == PUBLIC_EVE_SELECTION
+            and values["engagement_epoch"] == PUBLIC_EVE_ENGAGEMENT
+            and values["mandate_id"] == PUBLIC_EVE_MANDATE
+            and values["role"] == "owner"
+            and values["channel"] == "slack"
+        )
         _need(
             values["role"] in ROLE_PERMISSIONS
             and values["channel"] in CHANNELS
             and (values["role"] == "scheduler") == (values["channel"] == "schedule")
-            and _hex(values["engagement_epoch"], 32),
+            and (_hex(values["engagement_epoch"], 32) or public_eve),
             code,
         )
         return cls(**values)
@@ -1879,14 +1892,16 @@ def _write_private(path: Path, value: Json, *, replace: bool = True) -> None:
             os.unlink(temporary)
 
 
-def publish_plan(directory: Path, plan: LearningPlan) -> str:
-    """Trusted worker-side producer: seal the current plan for one workflow."""
+def publish_plan(directory: Path, plan: LearningPlan, *, replace_existing: bool = True) -> str:
+    """Seal the current plan, optionally allowing only initial publish or identical replay."""
     key = _key(directory)
     body = plan.document()
-    _write_private(
-        plan_record_path(directory, plan.tenant, plan.workflow_ref),
-        {"plan": body, "seal_sha256": _seal(key, body)},
-    )
+    path = plan_record_path(directory, plan.tenant, plan.workflow_ref)
+    record = {"plan": body, "seal_sha256": _seal(key, body)}
+    try:
+        _write_private(path, record, replace=replace_existing)
+    except FileExistsError:
+        _need(_read_private(path, MAX_RECORD_BYTES) == record, "published_learning_plan_conflict")
     return plan.plan_ref
 
 
@@ -1992,6 +2007,14 @@ def _authorize(args: argparse.Namespace) -> Json:
         "grant_ref": args.grant_ref,
     }
     selected = {"schema_version": SELECTION_SCHEMA, **values}
+    LearningSelection.from_document(selection, selected)
+    if engagement == PUBLIC_EVE_ENGAGEMENT:
+        _need(
+            not details["expired"]
+            and not details["withdrawn"]
+            and args.expires_at <= spec["expires_at"],
+            "standing_mandate_unavailable",
+        )
     key_path = directory / KEY_FILE
     if not os.path.lexists(key_path):
         _write_private(key_path, {"key": secrets.token_hex(32)}, replace=False)

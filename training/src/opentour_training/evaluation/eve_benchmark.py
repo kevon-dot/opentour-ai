@@ -17,13 +17,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
-from opentour_training.evaluation.statistics_kernel import (
-    binomial_lower_bound,
-    binomial_upper_bound,
-    independent_family_interval,
-    paired_binary_interval,
-)
-
 MANIFEST_SCHEMA = "opentour.eve-benchmark-manifest.v1"
 SCORECARD_SCHEMA = "opentour.eve-benchmark-scorecard.v1"
 DISPOSITION_SCHEMA = "opentour.eve-benchmark-disposition.v1"
@@ -214,7 +207,9 @@ def freeze_manifest(
     alpha: float,
     materiality_min_errors: int,
     min_recurring_families: int,
-    adjudicator_kind: Literal["generated_fixture", "pi_school_domain_reviewer"],
+    adjudicator_kind: Literal[
+        "generated_fixture", "pi_school_domain_reviewer", "public_rehearsal_operator"
+    ],
     ground_truth_audit_receipt_ref: str | None = None,
 ) -> FrozenManifest:
     """Freeze cases, families, rubric, scorer, arms and thresholds BEFORE any output exists."""
@@ -477,6 +472,11 @@ def _two_sided(k: int, n: int, alpha: float) -> dict[str, Any]:
             "upper": None,
             "note": "denominator_zero_unavailable",
         }
+    from opentour_training.evaluation.statistics_kernel import (
+        binomial_lower_bound,
+        binomial_upper_bound,
+    )
+
     return {
         "k": k,
         "n": n,
@@ -631,6 +631,11 @@ def score_heldout(
     elif not denominator_ok:
         claim = "blocked_changed_denominator"
     else:
+        from opentour_training.evaluation.statistics_kernel import (
+            independent_family_interval,
+            paired_binary_interval,
+        )
+
         b, r = outcomes[BASELINE_ARM], outcomes[REPAIR_ARM]
         scor = [c for c in eligible if b[c] != "unresolved"]
         fixes = sorted(c for c in scor if _is_correct(r[c]) and not _is_correct(b[c]))

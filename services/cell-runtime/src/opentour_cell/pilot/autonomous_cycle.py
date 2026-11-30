@@ -10,14 +10,15 @@ import sqlite3
 import stat
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
+from functools import partial
 from pathlib import Path
 from typing import Any, Protocol
 
 from opentour_cell.pilot import approval_inbox, comparison_plan, repair_workflow, source_intake
 from opentour_cell.pilot.operating_point import canonical, digest
 from opentour_cell.pilot.simple_repair import membership
-from opentour_cell.pilot.training import LocalTrainingStore, _check_directory
+from opentour_cell.pilot.training import PUBLIC_EVE_ENGAGEMENT, LocalTrainingStore, _check_directory
 from opentour_cell.pilot.training_data import identifier
 
 Json = dict[str, Any]
@@ -245,8 +246,22 @@ def _admit(
         "fields": sorted(base["permitted_features"]),
         "rows": rows,
     }
-    admission = ledger.authorize_source(cfg["mandate_id"], request, actor=cfg["delegate"])
-    repair_workflow._record(memo, acquired)
+    source_guard = None
+    if cfg["engagement"] == PUBLIC_EVE_ENGAGEMENT:
+        from opentour_cell.pilot.live_authority import public_eve_source_guard
+
+        source_guard = partial(
+            public_eve_source_guard,
+            directory,
+            store.organization,
+            scope["workflow"],
+            connection_revision=pin,
+        )
+        admission = ledger.authorize_source(
+            cfg["mandate_id"], request, actor=cfg["delegate"], source_guard=source_guard
+        )
+    else:
+        admission = ledger.authorize_source(cfg["mandate_id"], request, actor=cfg["delegate"])
     run_id = admission["run_id"]
     _require(
         isinstance(run_id, str) and re.fullmatch(r"learning-[0-9a-f]{40}", run_id),
@@ -271,7 +286,16 @@ def _admit(
             training_expires_at=g["expires_at"],
         )
     grant_path = directory / ("cycle-source-" + run_id + ".json")
-    repair_workflow._record(grant_path, g)
+    with ExitStack() as handoff:
+        if source_guard is not None:
+            handoff.enter_context(store.engagement_guard(engagement_id=cfg["engagement"]))
+            handoff.enter_context(source_guard())
+            _require(
+                ledger.check_run(run_id, actor=cfg["delegate"]) == admission,
+                "source_authority_changed_before_handoff",
+            )
+        repair_workflow._record(memo, acquired)
+        repair_workflow._record(grant_path, g)
     return admission, acquired, grant_path
 
 

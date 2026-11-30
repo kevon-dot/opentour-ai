@@ -34,6 +34,33 @@ TEMPLATE = Path(__file__).resolve().parents[2] / "examples/pilot-learning-mandat
 DOC = Path(__file__).resolve().parents[2] / "docs/pilot-learning-runs.md"
 
 
+def test_named_public_eve_epoch_is_scoped_to_the_slack_owner_selection(tmp_path):
+    path = tmp_path.resolve() / lr.PUBLIC_EVE_SELECTION
+    selection = {
+        "schema_version": lr.SELECTION_SCHEMA,
+        "tenant": TENANT,
+        "actor": OWNER,
+        "role": "owner",
+        "channel": "slack",
+        "client": "scope-test",
+        "engagement_epoch": lr.PUBLIC_EVE_ENGAGEMENT,
+        "workflow_ref": WORKFLOW,
+        "mandate_id": lr.PUBLIC_EVE_MANDATE,
+        "grant_ref": "scope-test-grant",
+    }
+    assert lr.LearningSelection.from_document(path, selection).actor == OWNER
+    for key, changed in {
+        "engagement_epoch": "an-arbitrary-named-epoch",
+        "mandate_id": MANDATE,
+        "role": "operator",
+        "channel": "zapier",
+    }.items():
+        with pytest.raises(lr.LearningRunError, match="private_learning_selection_required"):
+            lr.LearningSelection.from_document(path, {**selection, key: changed})
+    with pytest.raises(lr.LearningRunError, match="private_learning_selection_required"):
+        lr.LearningSelection.from_document(path.with_name("another-slack.json"), selection)
+
+
 class GeneratedLedger:
     """Stand-in for the OPE-442 ledger: one reservation per fit identity across keys."""
 

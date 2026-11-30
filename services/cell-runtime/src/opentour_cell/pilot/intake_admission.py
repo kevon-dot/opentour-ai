@@ -33,6 +33,7 @@ from opentour_cell.pilot.intake_mcp import (
     parse_intake,
     require_ref,
 )
+from opentour_cell.pilot.training import PUBLIC_EVE_ENGAGEMENT
 
 MAX_RUNS = 1_000
 MAX_REQUEST_KEYS = 10_000
@@ -172,6 +173,39 @@ def require_readonly_snapshot(path: Path) -> None:
             private_header(Path(str(path) + suffix))
 
 
+@contextmanager
+def _intake_db(path: Path, *, write: bool) -> Iterator[sqlite3.Connection]:
+    if not write:
+        require_readonly_snapshot(path)
+    target = path.as_uri() + ("?mode=rw" if write else "?mode=ro")
+    db = sqlite3.connect(target, uri=True, timeout=5, isolation_level=None)
+    db.row_factory = sqlite3.Row
+    try:
+        if not write:
+            db.execute("PRAGMA query_only=ON")
+        db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+        yield db
+        db.commit()
+    except BaseException:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+
+def read_current_benchmark_run(
+    directory: Path, tenant: str, workflow: str, epoch: str
+) -> str | None:
+    """Read admission order under the caller's current exact-scope inspection grant."""
+    with _intake_db(directory / "intake.sqlite3", write=False) as db:
+        row = db.execute(
+            "SELECT run_ref FROM intake_benchmark_admissions WHERE tenant=? AND epoch=? "
+            "AND workflow_ref=? ORDER BY version DESC LIMIT 1",
+            (tenant, epoch, workflow),
+        ).fetchone()
+        return None if row is None else str(row["run_ref"])
+
+
 class DurableIntake:
     """An admission queue with one operation per authorized canonical intent."""
 
@@ -257,22 +291,26 @@ class DurableIntake:
                 and not info.st_mode & 0o077,
                 "private_intake_required",
             )
-        if not write:
-            require_readonly_snapshot(self.path)
-        target = self.path.as_uri() + ("?mode=rw" if write else "?mode=ro")
-        db = sqlite3.connect(target, uri=True, timeout=5, isolation_level=None)
-        db.row_factory = sqlite3.Row
-        try:
-            if not write:
-                db.execute("PRAGMA query_only=ON")
-            db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+        with _intake_db(self.path, write=write) as db:
             yield db
-            db.commit()
-        except BaseException:
-            db.rollback()
-            raise
-        finally:
-            db.close()
+
+    def enroll_public_eve_workflow(self, tenant: str, workflow: str, resource: str) -> None:
+        """Record the exact identity after the installed public source authority verifies it."""
+        tenant, workflow, resource = map(require_ref, (tenant, workflow, resource))
+        creation = "public-eve-source-" + _hash((tenant, workflow))[:48]
+        identity = (tenant, creation, workflow, resource, PUBLIC_EVE_ENGAGEMENT)
+        with self._db() as db:
+            rows = db.execute(
+                "SELECT tenant,creation_ref,workflow_ref,resource,epoch FROM intake_workflows "
+                "WHERE tenant=? AND (creation_ref=? OR workflow_ref=?)",
+                (tenant, creation, workflow),
+            ).fetchall()
+            if rows:
+                _require(
+                    len(rows) == 1 and tuple(rows[0]) == identity, "public_eve_workflow_conflict"
+                )
+                return
+            db.execute("INSERT INTO intake_workflows VALUES (?,?,?,?,?)", identity)
 
     def discover_sources(
         self, actor: IntakePrincipal, *, limit: int, cursor: str | None
@@ -641,13 +679,7 @@ class DurableIntake:
 
     def current_benchmark_run(self, tenant: str, workflow: str, epoch: str) -> str | None:
         """Metadata only; caller must hold a current exact-scope inspection guard."""
-        with self._db(write=False) as db:
-            row = db.execute(
-                "SELECT run_ref FROM intake_benchmark_admissions WHERE tenant=? AND epoch=? "
-                "AND workflow_ref=? ORDER BY version DESC LIMIT 1",
-                (tenant, epoch, workflow),
-            ).fetchone()
-            return None if row is None else str(row["run_ref"])
+        return read_current_benchmark_run(self.path.parent, tenant, workflow, epoch)
 
     @staticmethod
     def _materialized(db: sqlite3.Connection, actor: IntakePrincipal, run_ref: str) -> bool:

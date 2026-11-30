@@ -8,6 +8,7 @@ import os
 import signal
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -39,7 +40,9 @@ def run(
     once: bool,
     stopped: threading.Event,
 ) -> int:
+    from opentour_cell.pilot import eve_scan
     from opentour_cell.pilot.autonomous_cycle import cycle_once
+    from opentour_cell.pilot.eve_authority import SELECTION_FILE, renew_host_permit
     from opentour_cell.pilot.learning_runs import SCHEDULE_SELECTION
 
     identifier(organization)
@@ -50,10 +53,24 @@ def run(
         or not 5 <= interval <= 86400
     ):
         raise ValueError("invalid_worker_configuration")
-    while not stopped.is_set():
+
+    def eve_installed() -> bool:
+        return (
+            eve_scan.installed(directory)
+            or os.path.lexists(directory / SELECTION_FILE)
+            or os.path.lexists(directory / "eve-exchange" / "controls.sqlite3")
+        )
+
+    def scan_once() -> int:
         try:
             outcome: dict[str, Any]
-            if os.path.lexists(directory / SCHEDULE_SELECTION):
+            if eve_scan.installed(directory):
+                outcome = eve_scan.scan_tick(directory, organization, config, interval)
+            elif eve_installed():
+                # On the EVE route every fit consumes its own Slack decision. The separate
+                # standing classifier schedule may admit work automatically and cannot run here.
+                outcome = {"state": "waiting_for_scan"}
+            elif os.path.lexists(directory / SCHEDULE_SELECTION):
                 # Scheduled learning goes only through the shared learning-run admission, so a
                 # Slack or Zapier trigger for the same intent converges on the same run.
                 outcome = learning_tick(directory, organization)
@@ -73,7 +90,7 @@ def run(
                 if key in outcome
             }
             print(json.dumps(report), flush=True)
-            if once and outcome.get("state") == "held":
+            if outcome.get("state") == "held":
                 return 2
         except (OSError, ValueError):
             print(
@@ -81,10 +98,39 @@ def run(
                 file=sys.stderr,
                 flush=True,
             )
+            return 2
+        return 0
+
+    # The EVE lease is shorter than a discovery interval. Renew independently of a slow scan.
+    own_stop = threading.Event()
+
+    def permits() -> None:
+        while not own_stop.wait(5):
+            if stopped.is_set():
+                return
+            renew_host_permit(directory, organization)
+
+    keeper = None
+    next_scan = 0.0
+    try:
+        while not stopped.is_set():
+            if keeper is None and eve_installed():
+                renew_host_permit(directory, organization)
+                if not once:
+                    keeper = threading.Thread(target=permits, name="eve-permit", daemon=True)
+                    keeper.start()
+            delay = next_scan - time.monotonic()
+            if delay > 0:
+                stopped.wait(min(5.0, delay) if keeper is None else delay)
+                continue
+            result = scan_once()
             if once:
-                return 2
-        if once or stopped.wait(interval):
-            break
+                return result
+            next_scan = time.monotonic() + (5 if eve_scan.installed(directory) else interval)
+    finally:
+        own_stop.set()
+        if keeper is not None:
+            keeper.join()
     return 0
 
 

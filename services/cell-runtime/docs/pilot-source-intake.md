@@ -43,6 +43,24 @@ The owner receives a revision, exact byte and normalized source hashes, developm
 
 The managed workflow inspects grant metadata without opening protected answers. Simple repairs use a separate development file. Parameter training additionally requires the unexpired training attestation and the confirmed class. Inference consumes only frozen case IDs and allowed features. A separate evaluator can then open the approved references and provenance. A structurally valid empty protected set leaves the evaluation without evidence. A trusted operator who already has supplied repair outputs can use `supplied_manifest` to produce the existing evaluation-only enrollment shape. Unknown predictions stay missing, and predictions for any outside event are refused.
 
+## Freeze the current public EVE scan
+
+After **Start scan** finishes, run the source command as the installed worker identity.
+The command selects the current Watching scan. The public rehearsal's signed owner scope,
+native source receipt, and separate training consent must still be current.
+
+```sh
+"$OPENTOUR_WORKER_PYTHON" -I -B "$OPENTOUR_WORKER_KIT/opentour-slack.pyz" source \
+  --store "$OPENTOUR_WORKER_DIRECTORY/training.sqlite3" --organization "$OPENTOUR_ORGANIZATION" \
+  freeze-public --workspace "$OPENTOUR_SLACK_WORKSPACE" --channel "$OPENTOUR_SLACK_CHANNEL" \
+  --actor "$OPENTOUR_SLACK_OWNER"
+```
+
+Use both `--scan-generation` and `--source-revision` to require a particular scan.
+The command returns the committed `intake_revision` for private EVE capture. It preserves
+native development and protected case families. The observed development review supplies the
+generative error evidence. A parked, changed or withdrawn scan holds the freeze.
+
 ## Withdraw and close
 
 ```sh
@@ -103,6 +121,12 @@ checkpoint. Its actors map must explicitly authorize the authenticated Slack
 user ID. A user with live inspection can see current bindings and request
 custodian action. Only a user with current live custodian authority can save.
 The starter owner mapping grants no live role.
+
+To display the signed training policy in **Workflow settings**, the operator
+can set `owner_settings_authority_file` to the basename of the already-provisioned
+administrator-controlled owner settings authority in the private worker directory.
+The current Slack actor needs both live workflow access and settings read access.
+If the binding or authority is absent, the modal omits the training policy.
 
 The intake worker needs its own intake grant to discover the resulting
 `feed_binding_ref` and submit a typed live request. Source ingestion depends

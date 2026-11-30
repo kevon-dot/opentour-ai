@@ -1005,7 +1005,8 @@ def test_every_path_the_units_hold_secrets_or_state_in_is_outside_the_volume():
     readme = (HOST / "README.md").read_text()
     for path in outside:
         assert f"`{path}`" in readme, path
-    assert "not yet written (OPE-566)" in readme
+    assert "per-engagement anchor history" in readme
+    assert "Never copy it into a snapshot" in readme
     assert "Not in the distributed kit yet." in readme
 
 
