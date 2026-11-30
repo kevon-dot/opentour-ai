@@ -47,6 +47,8 @@ _HASH = re.compile(r"[0-9a-f]{64}")
 _VERSION = re.compile(r"[0-9]{1,4}(?:\.[0-9]{1,4}){1,2}")
 _SSH = re.compile(r"SHA256:[A-Za-z0-9+/]{43}")
 _INSTANCE = re.compile(r"[1-9][0-9]{0,19}")
+_REQUEST_UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
+_OPERATION = re.compile(r"operation-[A-Za-z0-9][A-Za-z0-9_-]{0,117}")
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 _MODEL = "150815d5b113536a83f24099528794686055675953cfcc14cdc6dbdadd86edfc"
 _TOKENIZER = "286acad9b0e27fce778ac429763536accf618ccb6ed72963b6f94685e531c5c7"
@@ -104,6 +106,24 @@ _NUMBERS = {
     "free_disk_bytes",
     "estimated_all_in_cents",
 }
+_FLEX_TIMES = {
+    "submitted_at",
+    "first_started_at",
+    "last_started_at",
+    "queue_seconds",
+    "max_run_seconds",
+    "cleanup_deadline",
+}
+_FLEX_FIELDS = _FLEX_TIMES | {
+    "request_id",
+    "request_sha256",
+    "operation_name",
+    "target_instance_id",
+}
+_FLEX_QUEUE_SECONDS = 600
+_FLEX_START_CUTOFF_SECONDS = 720
+_FLEX_RUNTIME_SECONDS = 7800
+_FLEX_CLEANUP_SECONDS = 8820
 
 
 @dataclass(frozen=True)
@@ -127,9 +147,46 @@ def _matches(value: object, pattern: re.Pattern[str]) -> bool:
     return isinstance(value, str) and pattern.fullmatch(value) is not None
 
 
+def _covered_host_seconds(observation: dict[str, Any]) -> int:
+    if observation["provisioning_model"] == "SPOT":
+        return int(observation["provider_deadline"] - observation["provider_created_at"])
+
+    flex = observation["flex"]
+    _need(
+        isinstance(flex, dict)
+        and flex.keys() == _FLEX_FIELDS
+        and all(type(flex[name]) is int for name in _FLEX_TIMES)
+        and _matches(flex["request_id"], _REQUEST_UUID)
+        and _matches(flex["request_sha256"], _HASH)
+        and _matches(flex["operation_name"], _OPERATION)
+        and _matches(flex["target_instance_id"], _INSTANCE)
+        and flex["target_instance_id"] == observation["instance_id"],
+        "eve_precharge_flex_request_unverified",
+    )
+    submitted, started, cleanup = (
+        flex[name] for name in ("submitted_at", "first_started_at", "cleanup_deadline")
+    )
+    _need(
+        observation["zone"] == "us-central1-a"
+        and flex["queue_seconds"] == _FLEX_QUEUE_SECONDS
+        and flex["max_run_seconds"] == _FLEX_RUNTIME_SECONDS
+        and 0 < submitted <= observation["provider_created_at"] <= started
+        and started <= submitted + _FLEX_START_CUTOFF_SECONDS
+        and started == flex["last_started_at"]
+        and started <= observation["observed_at"]
+        and observation["provider_deadline"] == started + _FLEX_RUNTIME_SECONDS
+        and cleanup == submitted + _FLEX_CLEANUP_SECONDS,
+        "eve_precharge_flex_window_unverified",
+    )
+    # Runtime authority still ends on the provider deadline. Pricing covers cleanup as well.
+    return int(cleanup - submitted)
+
+
 def _host_from_payload(payload: dict[str, object], item: entry.Prepared, now: float) -> Host:
     spec = item.spend["reservation"]
     observation = payload.get("observation")
+    provisioning = observation.get("provisioning_model") if isinstance(observation, dict) else None
+    fields = _HOST_FIELDS | {"flex"} if provisioning == "FLEX_START" else _HOST_FIELDS
     _need(
         payload.keys()
         == {
@@ -145,7 +202,7 @@ def _host_from_payload(payload: dict[str, object], item: entry.Prepared, now: fl
         and payload["kind"] == HOST_KIND
         and all(payload[field] == spec[field] for field in (*_SCOPE, "fit_intent_digest"))
         and isinstance(observation, dict)
-        and observation.keys() == _HOST_FIELDS,
+        and observation.keys() == fields,
         "eve_precharge_host_scope_changed",
     )
     assert isinstance(observation, dict)
@@ -162,13 +219,14 @@ def _host_from_payload(payload: dict[str, object], item: entry.Prepared, now: fl
     binding = item.dispatch.binding
     identity = observation["instance_id"]
     end = observation["provider_deadline"]
+    _need(provisioning in ("SPOT", "FLEX_START"), "eve_precharge_host_unverified")
+    covered_seconds = _covered_host_seconds(observation)
     _need(
         _matches(identity, _INSTANCE)
         and spec["host_ref"] == observation["host_ref"] == f"gce-{identity}"
         and _matches(observation["project"], re.compile(r"[a-z][a-z0-9-]{4,29}"))
         and _matches(observation["zone"], re.compile(re.escape(binding.region) + r"-[a-z]"))
         and observation["status"] == "RUNNING"
-        and observation["provisioning_model"] == "SPOT"
         and observation["machine_type"] == "a2-ultragpu-1g"
         and observation["service_accounts"] == []
         and observation["termination_action"] == "DELETE"
@@ -192,11 +250,11 @@ def _host_from_payload(payload: dict[str, object], item: entry.Prepared, now: fl
         and observation["trainer_ready"] is True
         and all(observation[name] == spec[name] for name in _PRICE)
         and 0
-        < ((end - observation["provider_created_at"]) * spec["hourly_cents"] + 3599) // 3600
+        < (covered_seconds * spec["hourly_cents"] + 3599) // 3600
         <= observation["estimated_all_in_cents"]
         <= spec["max_cents"]
         <= 1000
-        and 0 < end - observation["provider_created_at"] <= 14400
+        and 0 < covered_seconds <= 14400
         and observation["provider_created_at"] <= min(spec["starts_at"], observation["observed_at"])
         and observation["observed_at"] <= born <= now < min(expiry, spec["deadline"])
         and spec["deadline"] <= expiry <= end,

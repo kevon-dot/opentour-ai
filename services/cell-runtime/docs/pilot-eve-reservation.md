@@ -105,9 +105,22 @@ fields are `fit_intent_digest` and an `observation` object:
 - Provider identity and expiry include `project`, `zone`, `instance_id` (provider's decimal ID
   string), `host_ref` (`gce-` plus that ID), `status`, `provisioning_model`, `machine_type`,
   `service_accounts`, `ssh_host_sha256`, `termination_action`, `provider_created_at`,
-  `provider_deadline`, and `observed_at`. The VM must be running as Spot with a single A100
-  80 GB, an independently verified SSH host key, provider DELETE deadline, and no attached
-  service account. The three provider times are whole epoch seconds.
+  `provider_deadline`, and `observed_at`. The VM must be running with a single A100 80 GB,
+  an independently verified SSH host key, a provider DELETE deadline, and no attached service
+  account. The three provider times are whole epoch seconds.
+- Use `SPOT` for the existing Spot proof. Use `FLEX_START` only for the approved standalone
+  `us-central1-a` fallback. Only that observation also carries a `flex` object. Include exactly
+  `request_id` (the original lowercase canonical UUID v4), `request_sha256` (the exact insert
+  body hash, 64 lowercase hexadecimal characters), `operation_name` (the original provider
+  `operation-…` name), and `target_instance_id` (the same decimal string as `instance_id`).
+  Include integer `submitted_at`, `first_started_at`, `last_started_at`, `queue_seconds`,
+  `max_run_seconds`, and `cleanup_deadline`. The timestamps use epoch seconds. The queue is
+  600 seconds and the runtime is 7,800 seconds. The instance must first start at or after
+  provider creation and by 720 seconds after submission. Creation must be at or after
+  submission. The latest start must equal the first start, and observation must follow that
+  start. The provider DELETE deadline must equal the actual start plus 7,800 seconds.
+  Confirm the original operation and runtime readback before signing. A queued VM supplies no
+  fit authority. [Flex-start VM request](https://docs.cloud.google.com/compute/docs/instances/create-flex-start-vm)
 - Host readback includes `gpu_model`, `gpu_memory_mib`, `driver`, `cuda`, `free_disk_bytes`,
   `model_revision`, `model_sha256`, `tokenizer_sha256`, `template_sha256`,
   `image_manifest_sha256`, `image_id` (image config digest), `network_isolated`,
@@ -116,8 +129,12 @@ fields are `fit_intent_digest` and an `observation` object:
   `hourly_cents`, `max_rows`, `steps`, `estimated_all_in_cents`,
   `capability_receipt_ref`, `capture_witness_sha256`, `capture_digest`,
   `benchmark_manifest_digest`, and `request_sha256`. The estimate includes the entire
-  provider-billed interval and storage inside the approved ceiling. The signed host,
-  protected-membership, and operator-review windows cover the proposed reservation deadline.
+  provider-billed interval and storage inside the approved ceiling. For Flex-start the cleanup
+  deadline is submission plus 8,820 seconds. Price the entire interval from submission through
+  that deadline, including the existing teardown margin. Stop runtime authority at the earlier
+  provider or fit deadline. The signed host, protected-membership, and operator-review windows
+  cover the proposed reservation deadline. The controller owns cleanup and final provider
+  readback. [OPE-565 host contract](https://linear.app/opentourai/issue/OPE-565)
 
 The verifier resolves a current eligible residual, its exact fixed-step recipe, and the
 observed model route. It checks the proof commitments and current source under the native

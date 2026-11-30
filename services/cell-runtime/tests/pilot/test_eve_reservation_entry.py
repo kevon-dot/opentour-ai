@@ -384,11 +384,12 @@ def test_second_plan_cannot_replace_a_sealed_current_plan(tmp_path, proposal, mo
     assert before == path.read_bytes()
 
 
-@pytest.fixture
-def host_probe(proposal):
+def _host_probe(proposal, *, flex=False):
     from opentour_cell.pilot import eve_public_admission as live
 
     draft, context, binding, now = proposal
+    if flex:
+        draft = draft | {"max_cents": 1000, "hourly_cents": 350}
     tokenizer, template = live._TOKENIZER, live._TEMPLATE
     host_ref = "gce-1234567890123"
     fingerprint = (
@@ -437,6 +438,26 @@ def host_probe(proposal):
         "benchmark_manifest_digest": "sha256:" + "7" * 64,
         "request_sha256": "8" * 64,
     }
+    if flex:
+        submitted, started = now - 800, now - 80
+        observation.update(
+            provisioning_model="FLEX_START",
+            provider_created_at=submitted,
+            provider_deadline=started + 7800,
+            estimated_all_in_cents=858,
+            flex={
+                "request_id": "abcdef01-2345-4678-9abc-def012345678",
+                "request_sha256": "a" * 64,
+                "operation_name": "operation-42-generated",
+                "target_instance_id": observation["instance_id"],
+                "submitted_at": submitted,
+                "first_started_at": started,
+                "last_started_at": started,
+                "queue_seconds": 600,
+                "max_run_seconds": 7800,
+                "cleanup_deadline": submitted + 8820,
+            },
+        )
     payload = {
         **{field: spec[field] for field in live._SCOPE},
         "profile_version": "1.0",
@@ -447,6 +468,16 @@ def host_probe(proposal):
         "observation": observation,
     }
     return live, item, payload, now
+
+
+@pytest.fixture
+def host_probe(proposal):
+    return _host_probe(proposal)
+
+
+@pytest.fixture
+def flex_host_probe(proposal):
+    return _host_probe(proposal, flex=True)
 
 
 @pytest.mark.parametrize(
@@ -474,6 +505,103 @@ def test_signed_host_binding_refuses_wrong_host_readiness_or_price(host_probe, c
     observation = payload["observation"] | changed
     with pytest.raises(entry.ReservationHeld):
         live._host_from_payload(payload | {"observation": observation}, item, now)
+
+
+def test_flex_host_at_queue_cutoff_covers_cleanup_without_extending_fit(flex_host_probe):
+    live, item, payload, now = flex_host_probe
+    host = live._host_from_payload(payload, item, now)
+    assert host.valid_until == item.spend["reservation"]["deadline"]
+    assert host.details["flex"]["first_started_at"] == host.details["flex"]["submitted_at"] + 720
+    assert host.details["flex"]["cleanup_deadline"] == host.details["provider_deadline"] + 300
+    assert host.details["estimated_all_in_cents"] == 858
+
+
+@pytest.mark.parametrize(
+    "changed",
+    [
+        {"request_id": "abcdef01-2345-3678-9abc-def012345678"},
+        {"request_id": "ABCDEF01-2345-4678-9abc-def012345678"},
+        {"request_id": "abcdef01-2345-4678-7abc-def012345678"},
+        {"request_sha256": "sha256:" + "a" * 64},
+        {"operation_name": "operations/operation-42"},
+        {"operation_name": "operation-"},
+        {"target_instance_id": "2345678901234"},
+        {"target_instance_id": 1234567890123},
+        {"submitted_at": True},
+        {"queue_seconds": 601},
+        {"max_run_seconds": 7799},
+        {"cleanup_deadline": None},
+        {"unknown_cleanup": True},
+    ],
+)
+def test_flex_host_refuses_changed_or_ambiguous_operation(flex_host_probe, changed):
+    live, item, payload, now = flex_host_probe
+    payload["observation"]["flex"].update(changed)
+    with pytest.raises(entry.ReservationHeld, match="eve_precharge_flex"):
+        live._host_from_payload(payload, item, now)
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "restarted",
+        "started_late",
+        "before_provider_created",
+        "observed_before_start",
+        "provider_deadline_changed",
+        "cleanup_deadline_changed",
+        "fallback_zone",
+        "pending",
+        "underpriced_cleanup",
+        "past_cap",
+    ],
+)
+def test_flex_host_refuses_unbounded_or_unavailable_run(flex_host_probe, field):
+    live, item, payload, now = flex_host_probe
+    observation = payload["observation"]
+    flex = observation["flex"]
+    started = flex["first_started_at"]
+    deadline = observation["provider_deadline"]
+    observation_change, flex_change = {
+        "restarted": ({}, {"last_started_at": started + 1}),
+        "started_late": (
+            {"provider_deadline": deadline + 1},
+            {"first_started_at": started + 1, "last_started_at": started + 1},
+        ),
+        "before_provider_created": ({"provider_created_at": started + 1}, {}),
+        "observed_before_start": ({"observed_at": started - 1}, {}),
+        "provider_deadline_changed": ({"provider_deadline": deadline + 1}, {}),
+        "cleanup_deadline_changed": ({}, {"cleanup_deadline": flex["cleanup_deadline"] - 1}),
+        "fallback_zone": ({"zone": "us-central1-c"}, {}),
+        "pending": ({"status": "PROVISIONING"}, {}),
+        "underpriced_cleanup": ({"estimated_all_in_cents": 857}, {}),
+        "past_cap": ({"estimated_all_in_cents": 1001}, {}),
+    }[field]
+    observation.update(observation_change)
+    flex.update(flex_change)
+    with pytest.raises(entry.ReservationHeld):
+        live._host_from_payload(payload, item, now)
+
+
+def test_flex_host_refuses_stale_authority_before_provider_cutoff(flex_host_probe):
+    live, item, payload, _ = flex_host_probe
+    with pytest.raises(entry.ReservationHeld, match="eve_precharge_host_unverified"):
+        live._host_from_payload(payload, item, item.spend["reservation"]["deadline"])
+
+
+def test_host_provisioning_keeps_exact_spot_and_requires_flex_extension(
+    host_probe, flex_host_probe
+):
+    live, item, spot_payload, now = host_probe
+    live._host_from_payload(spot_payload, item, now)
+    spot_payload["observation"]["zone"] = "us-central1-c"
+    live._host_from_payload(spot_payload, item, now)
+    _, flex_item, flex_payload, flex_now = flex_host_probe
+    spot_payload["observation"]["flex"] = flex_payload["observation"].pop("flex")
+    with pytest.raises(entry.ReservationHeld, match="eve_precharge_host_scope_changed"):
+        live._host_from_payload(spot_payload, item, now)
+    with pytest.raises(entry.ReservationHeld, match="eve_precharge_host_scope_changed"):
+        live._host_from_payload(flex_payload, flex_item, flex_now)
 
 
 def test_host_port_can_reserve_metadata_and_cannot_launch(host_probe):
