@@ -439,10 +439,11 @@ def _host_probe(proposal, *, flex_window=None):
         "request_sha256": "8" * 64,
     }
     if flex_window:
-        runtime, outer = flex_window
+        runtime, outer, zone = flex_window
         submitted, started = now - 800, now - 80
         observation.update(
             provisioning_model="FLEX_START",
+            zone=zone,
             provider_created_at=submitted,
             provider_deadline=started + runtime,
             estimated_all_in_cents=(outer * spec["hourly_cents"] + 3599) // 3600,
@@ -476,7 +477,14 @@ def host_probe(proposal):
     return _host_probe(proposal)
 
 
-@pytest.fixture(params=[(7800, 8820), (4680, 5700)], ids=["historical", "short"])
+@pytest.fixture(
+    params=[
+        (7800, 8820, "us-central1-a"),
+        (4680, 5700, "us-central1-a"),
+        (4680, 5700, "us-central1-c"),
+    ],
+    ids=["historical-a", "short-a", "short-c"],
+)
 def flex_window(request):
     return request.param
 
@@ -621,7 +629,7 @@ def test_flex_host_refuses_unbounded_or_unavailable_run(flex_host_probe, field):
         "provider_deadline_too_late": ({"provider_deadline": deadline + 1}, {}),
         "cleanup_deadline_changed": ({}, {"cleanup_deadline": flex["cleanup_deadline"] - 1}),
         "mixed_window": ({}, {"max_run_seconds": 4680 if runtime == 7800 else 7800}),
-        "fallback_zone": ({"zone": "us-central1-c"}, {}),
+        "fallback_zone": ({"zone": "us-central1-f"}, {}),
         "pending": ({"status": "PROVISIONING"}, {}),
         "underpriced_cleanup": ({"estimated_all_in_cents": estimate - 1}, {}),
         "past_cap": ({"estimated_all_in_cents": 1001}, {}),
@@ -636,6 +644,14 @@ def test_flex_host_refuses_stale_authority_before_provider_cutoff(flex_host_prob
     live, item, payload, _ = flex_host_probe
     with pytest.raises(entry.ReservationHeld, match="eve_precharge_host_unverified"):
         live._host_from_payload(payload, item, item.spend["reservation"]["deadline"])
+
+
+@pytest.mark.parametrize("zone", ["us-central1-c", ["us-central1-a"]])
+def test_legacy_flex_window_rejects_other_zone_or_malformed_zone(proposal, zone):
+    live, item, payload, now = _host_probe(proposal, flex_window=(7800, 8820, "us-central1-a"))
+    payload["observation"]["zone"] = zone
+    with pytest.raises(entry.ReservationHeld, match="eve_precharge_flex_window_unverified"):
+        live._host_from_payload(payload, item, now)
 
 
 def test_host_provisioning_keeps_exact_spot_and_requires_flex_extension(

@@ -122,7 +122,11 @@ _FLEX_FIELDS = _FLEX_TIMES | {
 }
 _FLEX_QUEUE_SECONDS = 600
 _FLEX_START_CUTOFF_SECONDS = 720
-_FLEX_WINDOWS_SECONDS = frozenset({(7800, 8820), (4680, 5700)})
+_FLEX_ZONE_WINDOWS = (
+    ("us-central1-a", 7800, 8820),
+    ("us-central1-a", 4680, 5700),
+    ("us-central1-c", 4680, 5700),
+)
 
 
 @dataclass(frozen=True)
@@ -169,9 +173,8 @@ def _covered_host_seconds(observation: dict[str, Any]) -> int:
     covered_seconds = cleanup - submitted
     provider_deadline = observation["provider_deadline"]
     _need(
-        observation["zone"] == "us-central1-a"
+        (observation["zone"], runtime, covered_seconds) in _FLEX_ZONE_WINDOWS
         and flex["queue_seconds"] == _FLEX_QUEUE_SECONDS
-        and (runtime, covered_seconds) in _FLEX_WINDOWS_SECONDS
         and 0 < submitted <= observation["provider_created_at"] <= started
         and started <= submitted + _FLEX_START_CUTOFF_SECONDS
         and started == flex["last_started_at"]
