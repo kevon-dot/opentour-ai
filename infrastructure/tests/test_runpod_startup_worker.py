@@ -31,6 +31,7 @@ class StartupWorkerTests(unittest.TestCase):
         self.launch = Mock(return_value={"generated_control": True})
         self.worker = StartupWorker(
             self.binding, self.oracle, self.launch, "c" * 64, clock=lambda: self.now,
+            sleep=Mock(),
         )
         self.job = {"id": "fixture-job", "input": startup_input(self.attempt)}
 
@@ -80,6 +81,29 @@ class StartupWorkerTests(unittest.TestCase):
         self.assertEqual(self.worker(self.job), {
             "state": "held", "reason": "startup_boundary_unavailable",
         })
+
+    def test_retry_reuses_original_execution_and_only_reads(self):
+        enroll = self.oracle.enroll.side_effect
+        self.oracle.enroll.side_effect = lambda identity: (
+            None if self.oracle.enroll.call_count == 1 else enroll(identity)
+        )
+        heartbeat = self.oracle.heartbeat.side_effect
+        self.oracle.heartbeat.side_effect = lambda receipt: (
+            None if self.oracle.heartbeat.call_count == 1 else heartbeat(receipt)
+        )
+        self.assertEqual(self.worker(self.job)["reason"], "oracle_stop")
+        self.assertEqual(self.oracle.enroll.call_count, 2)
+        self.assertEqual(self.oracle.enroll.call_args_list[0], self.oracle.enroll.call_args_list[1])
+        self.assertEqual(self.oracle.heartbeat.call_count, 2)
+        self.oracle.submit_proof.assert_called_once()
+        self.launch.assert_called_once()
+
+    def test_unavailable_proof_is_not_retried(self):
+        self.oracle.submit_proof.side_effect = None
+        self.oracle.submit_proof.return_value = None
+        self.assertEqual(self.worker(self.job)["reason"], "startup_receipt_unverified")
+        self.oracle.submit_proof.assert_called_once()
+        self.oracle.heartbeat.assert_not_called()
 
 
 if __name__ == "__main__":

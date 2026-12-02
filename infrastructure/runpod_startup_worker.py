@@ -12,6 +12,7 @@ import uuid
 from collections.abc import Callable, MutableMapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TypeVar
 
 from infrastructure.runpod_startup_client import (
     Decision, Identity, Lease, OracleClient, Probe, Receipt,
@@ -27,6 +28,9 @@ TOKEN = re.compile(r"[A-Za-z0-9_-]{1,128}")
 HASH = re.compile(r"[0-9a-f]{64}")
 UUID4 = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
 ORACLE_CREDENTIAL = "OPENTOUR_RUNPOD_STARTUP_CREDENTIAL"
+_READ_ATTEMPTS = 3
+_READ_WINDOW_SECONDS = 12
+_T = TypeVar("_T")
 
 
 def startup_input(attempt_id: str) -> dict[str, str]:
@@ -114,7 +118,9 @@ class StartupWorker:
         return {"state": "stopped", "reason": "cutoff_reached"}
 
     def _lease(self, identity: Identity) -> Lease:
-        lease = self.oracle.enroll(identity)
+        # Oracle reuses the same nonce for an authenticated retry of this exact
+        # execution. Runpod submission and proof writes remain single-attempt.
+        lease = self._retry_read(lambda: self.oracle.enroll(identity))
         now = self.clock()
         if (
             type(lease) is not Lease
@@ -131,6 +137,24 @@ class StartupWorker:
         ):
             raise Hold("startup_lease_unverified")
         return lease
+
+    def _retry_read(self, action: Callable[[], _T | None], cutoff: float | None = None) -> _T | None:
+        # Do not accept a response that arrives after this window. The client
+        # also bounds socket operations, and the independent watchdog owns cutoff.
+        deadline = self.clock() + _READ_WINDOW_SECONDS
+        if cutoff is not None:
+            deadline = min(deadline, cutoff)
+        for attempt in range(_READ_ATTEMPTS):
+            if self.clock() >= deadline:
+                return None
+            result = action()
+            if result is not None:
+                return result if self.clock() < deadline else None
+            if attempt + 1 < _READ_ATTEMPTS:
+                pause = min(0.5, deadline - self.clock())
+                if pause > 0:
+                    self.sleep(pause)
+        return None
 
     def _run(self, identity: Identity) -> None:
         lease = self._lease(identity)
@@ -153,7 +177,7 @@ class StartupWorker:
         ):
             raise Hold("startup_receipt_unverified")
         while self.clock() < lease.cutoff:
-            decision = self.oracle.heartbeat(receipt)
+            decision = self._retry_read(lambda: self.oracle.heartbeat(receipt), lease.cutoff)
             now = self.clock()
             if (
                 type(decision) is not Decision

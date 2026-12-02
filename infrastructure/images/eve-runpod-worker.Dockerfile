@@ -6,7 +6,7 @@ USER root
 COPY --from=uv /uv /usr/local/bin/uv
 COPY infrastructure/images/eve-runpod-sdk-amd64.lock /tmp/eve-runpod-sdk-amd64.lock
 RUN uv --no-config venv --python /opt/python/bin/python3.12 /opt/opentour-sdk \
- && uv --no-config pip sync --python /opt/opentour-sdk/bin/python --no-cache \
+ && UV_OFFLINE=0 uv --no-config pip sync --python /opt/opentour-sdk/bin/python --no-cache \
       --require-hashes --only-binary :all: --index-url https://pypi.org/simple \
       /tmp/eve-runpod-sdk-amd64.lock \
  && uv --no-config pip check --python /opt/opentour-sdk/bin/python
