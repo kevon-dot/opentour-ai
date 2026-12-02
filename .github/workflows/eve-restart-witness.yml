@@ -31,9 +31,9 @@ jobs:
           mkdir "$out"
           docker buildx version
           docker buildx create --driver docker-container --use
-          docker buildx bake -f training/gpu/eve-bake.hcl \
+          docker buildx bake --allow "fs.write=$out" -f training/gpu/eve-bake.hcl \
             --set 'eve-restart-witness.output=type=docker' \
-            --set "eve-restart-witness.output+=type=oci,dest=$RUNNER_TEMP/restart-witness.oci.tar" \
+            --set "eve-restart-witness.output+=type=oci,dest=$out/restart-witness.oci.tar" \
             --provenance=false --sbom=false --metadata-file "$out/build-metadata.json" \
             eve-restart-witness
       - name: Bind selected OCI manifest and image config to the exact source
@@ -42,7 +42,7 @@ jobs:
           out="$RUNNER_TEMP/restart-witness"
           image=$(docker image inspect --format '{{.Id}}' opentour/eve-trainer-restart-witness:local)
           test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image")" = linux/amd64
-          python3 -I -B - "$out" "$image" "$RUNNER_TEMP/restart-witness.oci.tar" "$GITHUB_SHA" <<'PY'
+          python3 -I -B - "$out" "$image" "$out/restart-witness.oci.tar" "$GITHUB_SHA" <<'PY'
           import hashlib
           import json
           import platform
@@ -105,7 +105,7 @@ jobs:
           }
           (out / "identity.json").write_text(json.dumps(value, sort_keys=True) + "\n")
           PY
-          rm "$RUNNER_TEMP/restart-witness.oci.tar"
+          rm "$out/restart-witness.oci.tar"
       - name: Verify isolated startup and genuine generated optimizer restart
         run: |
           set -euo pipefail
