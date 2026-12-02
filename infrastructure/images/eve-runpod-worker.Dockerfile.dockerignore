@@ -1,0 +1,7 @@
+**
+!infrastructure/__init__.py
+!infrastructure/images/eve-runpod-sdk-amd64.lock
+!infrastructure/eve_cpu_launcher.py
+!infrastructure/eve_runpod_launcher.py
+!infrastructure/runpod_startup_client.py
+!infrastructure/runpod_startup_worker.py

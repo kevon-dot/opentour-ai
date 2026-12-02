@@ -1,0 +1,56 @@
+name: OPE-565 Runpod worker packaging check
+
+on:
+  push:
+    branches:
+      - codex/ope-565-runpod-launcher
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    if: github.repository == 'kevon-dot/opentour-ai'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          persist-credentials: false
+      - name: Check the generated startup entry point
+        run: |
+          python3 -B -m unittest discover -s infrastructure/tests -p 'test_runpod_startup_worker.py'
+          python3 -B -m unittest discover -s infrastructure/tests -p 'test_eve_runpod_launcher.py'
+      - name: Build and check the Linux amd64 worker from the pinned trainer
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          image="opentour-eve-runpod-worker:generated-check"
+          docker build --platform linux/amd64 --file infrastructure/images/eve-runpod-worker.Dockerfile --tag "$image" .
+          test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}/{{.Config.User}}' "$image")" = linux/amd64/root
+          docker run --rm --network none --entrypoint /opt/opentour-sdk/bin/python "$image" -I -B -c '
+          import importlib.metadata
+          from infrastructure import eve_runpod_launcher, runpod_startup_worker
+          from runpod import serverless
+          assert importlib.metadata.version("runpod") == "2.4.1"
+          assert callable(eve_runpod_launcher.launch_generated)
+          assert callable(runpod_startup_worker.main)
+          assert callable(serverless.start)
+          '
+          status=0
+          docker run --rm --network none "$image" > boot.stdout 2> boot.stderr || status=$?
+          test "$status" = 1
+          test ! -s boot.stdout
+          grep -Fx 'EVE generated Runpod startup configuration unavailable' boot.stderr
+          test "$(wc -l < boot.stderr)" = 1
+          attempt=c75ef364-81ae-4e79-b236-f24f66345f20
+          request=$(python3 -B -c 'import sys; from infrastructure.runpod_startup_worker import startup_request_digest; print(startup_request_digest(sys.argv[1]))' "$attempt")
+          generated_credential=$(printf 'g%.0s' {1..43})
+          docker run --rm --network none \
+            -e RUNPOD_ENDPOINT_ID=generated-endpoint -e RUNPOD_POD_ID=generated-worker \
+            -e OPENTOUR_RUNPOD_ATTEMPT_ID="$attempt" -e OPENTOUR_RUNPOD_REQUEST_SHA256="$request" \
+            -e OPENTOUR_RUNPOD_STARTUP_CREDENTIAL="$generated_credential" \
+            -e OPENTOUR_RUNPOD_ORACLE_URL=https://127.0.0.1:1 "$image" \
+            --test_input '{"id":"generated-job","input":{"marker":"invalid-generated-input"}}' > sdk-local.log
+          grep -F 'generated_startup_input_required' sdk-local.log
