@@ -1,0 +1,28 @@
+name: OPE-565 exact amd64 trainer launcher check
+
+on:
+  push:
+    branches:
+      - codex/ope-565-amd64-launcher
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    if: github.repository == 'kevon-dot/opentour-ai'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          persist-credentials: false
+      - name: Verify the pinned trainer with generated inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -s)" = Linux
+          test "$(uname -m)" = x86_64
+          uname -srmo
+          docker version --format '{{.Server.Version}}'
+          bash infrastructure/tests/qualify_eve_trainer_amd64.sh
