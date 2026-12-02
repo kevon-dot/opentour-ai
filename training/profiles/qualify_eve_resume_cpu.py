@@ -11,6 +11,7 @@ import sys
 import tempfile
 import time
 from contextlib import ExitStack
+from hashlib import sha256
 from pathlib import Path
 from unittest.mock import patch
 
@@ -51,6 +52,56 @@ def make_base(path: Path) -> None:
     )
     MistralForCausalLM(config).save_pretrained(path)
     tokenizer.save_pretrained(path)
+
+
+def tensor_digest(tensors) -> str:
+    checksum = sha256()
+    for tensor in tensors:
+        array = tensor.detach().cpu().contiguous().numpy()
+        checksum.update(repr((array.dtype.str, array.shape)).encode())
+        checksum.update(array.tobytes())
+    return checksum.hexdigest()
+
+
+def adam_snapshot(states) -> dict:
+    return {
+        "steps": sorted({int(state["step"].item()) for state in states}),
+        "moments_sha256": tensor_digest(
+            state[field] for state in states for field in ("exp_avg", "exp_avg_sq")
+        ),
+    }
+
+
+def observe_first_optimizer_step(stack: ExitStack, receipt: Path) -> None:
+    from torch.optim.optimizer import (
+        register_optimizer_step_post_hook,
+        register_optimizer_step_pre_hook,
+    )
+
+    before = None
+
+    def snapshot(optimizer):
+        parameters = [
+            parameter for group in optimizer.param_groups for parameter in group["params"]
+        ]
+        states = [optimizer.state[parameter] for parameter in parameters]
+        return adam_snapshot(states) | {"weights_sha256": tensor_digest(parameters)}
+
+    def before_step(optimizer, _args, _kwargs):
+        nonlocal before
+        if before is None:
+            before = snapshot(optimizer)
+
+    def after_step(optimizer, _args, _kwargs):
+        with receipt.open("x") as stream:
+            json.dump({"before": before, "after": snapshot(optimizer)}, stream, sort_keys=True)
+        pre_hook.remove()
+        post_hook.remove()
+
+    pre_hook = register_optimizer_step_pre_hook(before_step)
+    post_hook = register_optimizer_step_post_hook(after_step)
+    stack.callback(pre_hook.remove)
+    stack.callback(post_hook.remove)
 
 
 def fixture_process(root: Path, args: list[str]) -> None:
@@ -97,6 +148,8 @@ def fixture_process(root: Path, args: list[str]) -> None:
             ("get_device_name", "generated CPU fixture"),
         ):
             stack.enter_context(patch.object(torch.cuda, name, return_value=value))
+        if trace := os.environ.get("EVE_FIXTURE_FIRST_STEP_RECEIPT"):
+            observe_first_optimizer_step(stack, Path(trace))
         # Optimizer, checkpoint bytes, RNG, run journal, CLI control and model replay are real.
         eve_sft.main()
 
@@ -130,9 +183,13 @@ def verify(root: Path) -> dict:
     cli = [sys.executable, "-m", MODULE]
     child = [sys.executable, str(Path(__file__).resolve()), "--fixture-process", str(root)]
 
-    def execute(command, *, expected_error=None):
+    def execute(command, *, expected_error=None, extra_env=None):
         result = subprocess.run(
-            [str(a) for a in command], env=env, text=True, capture_output=True, timeout=180
+            [str(a) for a in command],
+            env=env | (extra_env or {}),
+            text=True,
+            capture_output=True,
+            timeout=180,
         )
         if expected_error is None and result.returncode:
             raise RuntimeError(f"Unexpected exit {result.returncode}: {result.stderr[-2000:]}")
@@ -211,7 +268,23 @@ def verify(root: Path) -> dict:
     execute([*child, "resume", "--run-dir", run], expected_error="checkpoint_digest_mismatch")
     assert control("status", run)["status"] == "paused"
     (run / "checkpoint.pt").write_bytes(saved_bytes)
-    finished = json.loads(execute([*child, "resume", "--run-dir", run]))
+    trace = root / "first-resumed-step.json"
+    finished = json.loads(
+        execute(
+            [*child, "resume", "--run-dir", run],
+            extra_env={"EVE_FIXTURE_FIRST_STEP_RECEIPT": str(trace)},
+        )
+    )
+    first_step = eve_sft.read_file(trace)
+    before, after = first_step["before"], first_step["after"]
+    assert before["steps"] == [4] and after["steps"] == [5]
+    assert (
+        before["moments_sha256"]
+        == adam_snapshot(list(checkpoint["optimizer"]["state"].values()))["moments_sha256"]
+    )
+    assert before["weights_sha256"] == tensor_digest(checkpoint["weights"].values())
+    assert before["moments_sha256"] != after["moments_sha256"]
+    assert before["weights_sha256"] != after["weights_sha256"]
     assert finished["run_id"] == paused["run_id"] and finished["resumed_from_step"] == 4
     assert (
         finished["status"] == "completed"
@@ -258,6 +331,7 @@ def verify(root: Path) -> dict:
         "run_id": paused["run_id"],
         "confirmed_pause_step": 4,
         "restored_adam_step": 4,
+        "first_resumed_optimizer_step": first_step,
         "resumed_at_step": finished["resumed_from_step"] + 1,
         "completed_steps": finished["completed_steps"],
         "step_cap": finished["step_cap"],

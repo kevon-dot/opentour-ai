@@ -12,3 +12,10 @@ target "eve" {
   platforms  = ["linux/amd64"]
   tags       = ["opentour/eve-trainer:local"]
 }
+
+# Build/test only. Never import this target into the normal publish job.
+target "eve-restart-witness" {
+  inherits = ["eve"]
+  target   = "restart-witness"
+  tags     = ["opentour/eve-trainer-restart-witness:local"]
+}

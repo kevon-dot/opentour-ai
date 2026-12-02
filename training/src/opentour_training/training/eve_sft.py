@@ -16,6 +16,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from opentour_training.evaluation.eve_capture_contract import VERSION as STRUCTURED_DECODER
+from opentour_training.training.eve_capture_grammar import compile_constrained_generator
 from opentour_training.training.eve_model_pin import BASE_REVISION as BASE_REVISION
 from opentour_training.training.eve_model_pin import BASE_SHA256 as BASE_SHA256
 from opentour_training.training.eve_model_pin import COMPANION_SHA256 as COMPANION_SHA256
@@ -288,9 +290,51 @@ def fit(args: argparse.Namespace) -> None:
         print(json.dumps(run.control("status")))
 
 
+_RESTART_WITNESS_MARKER = Path(__file__).with_name("eve-restart-witness")
+_RESTART_WITNESS_STEP = 1
+_RESTART_WITNESS_WAIT_SECONDS = 90
+
+
+def restart_witness_enabled(saved: dict[str, Any]) -> bool:
+    try:
+        with os.fdopen(
+            os.open(_RESTART_WITNESS_MARKER, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb"
+        ) as marker:
+            info = os.fstat(marker.fileno())
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or (info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode), info.st_nlink)
+                != (0, 0, 0o444, 1)
+                or not os.fstatvfs(marker.fileno()).f_flag & os.ST_RDONLY
+                or marker.read(32) != b"eve-restart-witness-v1\n"
+            ):
+                raise ValueError("invalid_restart_witness_image")
+    except FileNotFoundError:
+        return False
+    if not saved["settings"].get("worker_permit"):
+        raise ValueError("restart_witness_requires_installed_worker")
+    return saved.get("resumed_from_step") != _RESTART_WITNESS_STEP and not (
+        saved["status"] == "paused" and saved["completed_steps"] == _RESTART_WITNESS_STEP
+    )
+
+
+def wait_for_restart_witness(run: Run, at_boundary: Callable[[dict[str, Any]], bool]) -> None:
+    deadline = time.monotonic() + _RESTART_WITNESS_WAIT_SECONDS
+    while True:
+        with run.edit() as state:
+            if at_boundary(state):
+                return
+            if time.monotonic() >= deadline:
+                state["status"] = "held"
+                return
+        # Keep the trainer process lease, but allow the worker to update its control journal.
+        time.sleep(0.25)
+
+
 def train(
     args: argparse.Namespace, run: Run, saved: dict[str, Any], elapsed: Callable[[], float]
 ) -> None:
+    restart_witness = restart_witness_enabled(saved)
     torch = runtime()
     peft = importlib.import_module("peft")
 
@@ -400,6 +444,9 @@ def train(
         )
 
     for step in range(len(losses), args.steps + 1):
+        if restart_witness and step == _RESTART_WITNESS_STEP:
+            wait_for_restart_witness(run, at_boundary)
+            return
         with run.edit() as state:
             if at_boundary(state):
                 return
@@ -495,8 +542,20 @@ def replay(args: argparse.Namespace) -> None:
     paired = membership_path is not None
     if paired != (expected_sha is not None):
         raise ValueError("paired_replay_requires_pinned_candidate")
+    structured = getattr(args, "structured_output", False)
+    inputs_sha256 = getattr(args, "inputs_sha256", None)
+    if structured and (
+        not paired
+        or not isinstance(inputs_sha256, str)
+        or not re.fullmatch(r"[a-f0-9]{64}", inputs_sha256)
+    ):
+        raise ValueError("structured_replay_requires_pinned_protected_inputs")
+    if structured and args.max_new_tokens != 128:
+        raise ValueError("structured_replay_requires_128_tokens")
+    if not structured and inputs_sha256 is not None:
+        raise ValueError("replay_input_pin_requires_structured_output")
     # Verify the frozen questions and candidate before allocating model memory.
-    baseline_inputs = replay_inputs(read_file(args.inputs))
+    baseline_inputs = replay_inputs(read_file(args.inputs, inputs_sha256))
     manifest = read_file(args.adapter / "manifest.json", expected_sha)
     simple_inputs = {}
     if membership_path is not None:
@@ -531,6 +590,7 @@ def replay(args: argparse.Namespace) -> None:
     model, tokenizer = load_model(torch, args.model_dir)
     model = peft.PeftModel.from_pretrained(model, args.adapter, is_trainable=False)
     model.eval()
+    constrained = compile_constrained_generator(model, tokenizer) if structured else None
     device = model.get_input_embeddings().weight.device
 
     def inputs(messages: list[dict[str, str]]) -> Any:
@@ -539,19 +599,21 @@ def replay(args: argparse.Namespace) -> None:
             raise ValueError("replay_input_exceeds_context")
         return torch.tensor([tokens], dtype=torch.long, device=device)
 
+    def predict(ids: Any) -> str:
+        if constrained is not None:
+            return constrained(ids, args.max_new_tokens)
+        return generate(model, tokenizer, ids, args.max_new_tokens)
+
     results = []
     for case, messages in baseline_inputs.items():
         baseline_ids = inputs(messages)
         repair_ids = inputs(simple_inputs[case]) if paired else baseline_ids
         with torch.inference_mode():
             with model.disable_adapter():
-                baseline = generate(model, tokenizer, baseline_ids, args.max_new_tokens)
-                prediction = {"case_ref": case, "baseline": baseline}
+                prediction = {"case_ref": case, "baseline": predict(baseline_ids)}
                 if paired:
-                    prediction["simple_repair"] = generate(
-                        model, tokenizer, repair_ids, args.max_new_tokens
-                    )
-            prediction["candidate"] = generate(model, tokenizer, repair_ids, args.max_new_tokens)
+                    prediction["simple_repair"] = predict(repair_ids)
+            prediction["candidate"] = predict(repair_ids)
         results.append(prediction)
     payload = {
         "base_revision": BASE_REVISION,
@@ -570,6 +632,8 @@ def replay(args: argparse.Namespace) -> None:
             baseline_inputs_digest=digest(baseline_inputs),
             simple_inputs_digest=digest(simple_inputs),
         )
+    if structured:
+        payload.update(decoder=STRUCTURED_DECODER, inputs_sha256=inputs_sha256)
     with open(args.output, "x", encoding="utf-8", opener=private_open) as handle:
         json.dump(payload, handle, ensure_ascii=False, indent=2)
         handle.write("\n")
@@ -637,6 +701,12 @@ def main() -> None:
     replay_cli.add_argument(
         "--candidate-manifest-sha256", help="Digest from the installed completed job receipt"
     )
+    replay_cli.add_argument(
+        "--structured-output",
+        action="store_true",
+        help="Use the pinned JSON grammar for all three protected replay arms",
+    )
+    replay_cli.add_argument("--inputs-sha256", help="Exact unlabeled protected replay input digest")
     replay_cli.set_defaults(run=replay)
     args = parser.parse_args()
     try:

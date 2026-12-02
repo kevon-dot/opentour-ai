@@ -1,0 +1,159 @@
+name: Qualify the EVE restart witness on Ubuntu
+
+on:
+  push:
+    branches: [codex/ope-558-hosted-witness-public]
+    paths:
+      - '.github/workflows/eve-restart-witness.yml'
+      - 'training/profiles/qualify_eve_worker_cpu.py'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  qualify:
+    if: github.ref == 'refs/heads/codex/ope-558-hosted-witness-public'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          persist-credentials: false
+      - name: Build the dedicated locked image and export its OCI layout
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          # This disposable hosted runner needs space for both CUDA image exports.
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+          out="$RUNNER_TEMP/restart-witness"
+          mkdir "$out"
+          docker buildx version
+          docker buildx create --driver docker-container --use
+          docker buildx bake -f training/gpu/eve-bake.hcl \
+            --set 'eve-restart-witness.output=type=docker' \
+            --set "eve-restart-witness.output+=type=oci,dest=$RUNNER_TEMP/restart-witness.oci.tar" \
+            --provenance=false --sbom=false --metadata-file "$out/build-metadata.json" \
+            eve-restart-witness
+      - name: Bind selected OCI manifest and image config to the exact source
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/restart-witness"
+          image=$(docker image inspect --format '{{.Id}}' opentour/eve-trainer-restart-witness:local)
+          test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image")" = linux/amd64
+          python3 -I -B - "$out" "$image" "$RUNNER_TEMP/restart-witness.oci.tar" "$GITHUB_SHA" <<'PY'
+          import hashlib
+          import json
+          import platform
+          import re
+          import sys
+          import tarfile
+          from pathlib import Path
+
+          output, config_id, archive, source = sys.argv[1:]
+          out = Path(output)
+
+          def read_regular(tar, name, cap):
+              member = tar.getmember(name)
+              assert member.isfile() and 0 < member.size <= cap
+              with tar.extractfile(member) as stream:
+                  return stream.read()
+
+          def blob(tar, descriptor, name):
+              digest = descriptor["digest"]
+              assert re.fullmatch(r"sha256:[0-9a-f]{64}", digest)
+              raw = read_regular(tar, "blobs/sha256/" + digest[7:], 1_000_000)
+              assert len(raw) == descriptor["size"]
+              assert "sha256:" + hashlib.sha256(raw).hexdigest() == digest
+              (out / name).write_bytes(raw)
+              return json.loads(raw)
+
+          with tarfile.open(archive, "r:") as tar:
+              index_wire = read_regular(tar, "index.json", 1_000_000)
+              descriptors = json.loads(index_wire)["manifests"]
+              assert len(descriptors) == 1
+              descriptor = descriptors[0]
+              assert descriptor["mediaType"] == "application/vnd.oci.image.manifest.v1+json"
+              if advertised_platform := descriptor.get("platform"):
+                  assert advertised_platform["architecture"] == "amd64"
+                  assert advertised_platform["os"] == "linux"
+              manifest = blob(tar, descriptor, "image-manifest.json")
+              config = blob(tar, manifest["config"], "image-config.json")
+              assert config["architecture"] == "amd64" and config["os"] == "linux"
+              assert config["config"]["User"] == "10001:10001"
+              assert manifest["config"]["digest"] == config_id
+              assert len(manifest["layers"]) == len(config["rootfs"]["diff_ids"]) > 0
+              for layer in manifest["layers"]:
+                  digest = layer["digest"]
+                  assert re.fullmatch(r"sha256:[0-9a-f]{64}", digest)
+                  member = tar.getmember("blobs/sha256/" + digest[7:])
+                  assert member.isfile() and member.size == layer["size"] > 0
+                  with tar.extractfile(member) as stream:
+                      assert "sha256:" + hashlib.file_digest(stream, "sha256").hexdigest() == digest
+              (out / "image-index.json").write_bytes(index_wire)
+
+          value = {
+              "artifact_kind": "local_oci_build_with_generated_cpu_qualification",
+              "build_target": "eve-restart-witness",
+              "source_commit": source,
+              "platform": "linux/amd64",
+              "runner_kernel": platform.release(),
+              "oci_index_digest": "sha256:" + hashlib.sha256(index_wire).hexdigest(),
+              "oci_manifest_digest": descriptor["digest"],
+              "image_config_digest": config_id,
+          }
+          (out / "identity.json").write_text(json.dumps(value, sort_keys=True) + "\n")
+          PY
+          rm "$RUNNER_TEMP/restart-witness.oci.tar"
+      - name: Verify isolated startup and genuine generated optimizer restart
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/restart-witness"
+          image=$(jq -er .image_config_digest "$out/identity.json")
+          sudo install -d -m 0700 -o 10001 -g 10001 "$out/cpu"
+          isolated=(--rm --pull never --network none --read-only --user 10001:10001 --cap-drop ALL --security-opt no-new-privileges --tmpfs /tmp:rw,nosuid,nodev,mode=1777,size=1g)
+          docker run "${isolated[@]}" "$image" serve --help
+          docker run "${isolated[@]}" --entrypoint /opt/venv/bin/python "$image" -I -B -c '
+          import errno, json, os, socket
+          from pathlib import Path
+          from opentour_training.training import eve_sft
+
+          assert (os.getuid(), os.getgid()) == (10001, 10001)
+          status = dict(line.split(":", 1) for line in Path("/proc/self/status").read_text().splitlines())
+          assert all(int(status[name], 16) == 0 for name in ("CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb"))
+          assert status["NoNewPrivs"].strip() == "1"
+          assert {name for _, name in socket.if_nameindex()} == {"lo"}
+          assert os.statvfs("/").f_flag & os.ST_RDONLY
+          try:
+              with socket.socket() as conn:
+                  conn.connect(("192.0.2.1", 443))
+          except OSError as failure:
+              assert failure.errno == errno.ENETUNREACH
+          else:
+              raise AssertionError("unexpected outbound route")
+          try:
+              eve_sft.restart_witness_enabled({"settings": {}, "status": "running", "completed_steps": 0})
+          except ValueError as failure:
+              assert str(failure) == "restart_witness_requires_installed_worker"
+          else:
+              raise AssertionError("qualification image did not require a native permit")
+          print(json.dumps({"uid": 10001, "gid": 10001, "interface": "lo", "read_only_root": True, "native_permit_required": True, "capabilities_dropped": True}, sort_keys=True))
+          ' > "$out/isolation.json"
+          docker run "${isolated[@]}" \
+            --mount "type=bind,src=$PWD/training/profiles,dst=/qualification,readonly" \
+            --mount "type=bind,src=$out/cpu,dst=/output" \
+            --entrypoint /opt/venv/bin/python "$image" -I -B -c \
+            'import runpy,sys;sys.path.insert(0,"/qualification");runpy.run_path("/qualification/qualify_eve_worker_cpu.py",run_name="__main__")' \
+            --restart-witness --receipt /output/worker.json --image-id "$image"
+          sudo chown -R "$(id -u):$(id -g)" "$out/cpu"
+          jq -e --arg image "$image" '.image_config_id == $image and .confirmed_pause_step == 1 and .resumed_from_step == 1 and .first_resumed_optimizer_step.after.steps == [2] and .completed_steps == 8 and .stopped_candidate_exists == false' "$out/cpu/worker.json" >/dev/null
+          cd "$out"
+          sha256sum ./*.json cpu/worker.json > SHA256SUMS
+          jq -r '"Qualified locally without publishing OCI image " + .oci_manifest_digest + " with config " + .image_config_digest' identity.json >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: eve-restart-witness-proof-${{ github.sha }}
+          path: ${{ runner.temp }}/restart-witness
+          if-no-files-found: error
+          retention-days: 7

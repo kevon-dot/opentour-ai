@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -16,7 +17,7 @@ from opentour_cell.pilot.eve_exchange import Exchange, digest
 from opentour_training.training.eve_host import TrainerHost
 from opentour_training.training.eve_run import Run
 from prepare_eve_rehearsal import write_group
-from qualify_eve_resume_cpu import fixture_process, make_base
+from qualify_eve_resume_cpu import adam_snapshot, fixture_process, make_base, tensor_digest
 
 
 def paced_fixture(root, args):
@@ -33,7 +34,7 @@ def paced_fixture(root, args):
         fixture_process(root, args)
 
 
-def qualify(root: Path, image_id: str) -> dict:
+def qualify(root: Path, image_id: str, *, restart_witness: bool = False) -> dict:
     if not __debug__:
         raise RuntimeError("qualification requires assertions")
     make_base(root / "base")
@@ -43,6 +44,7 @@ def qualify(root: Path, image_id: str) -> dict:
     work.mkdir(mode=0o700)
     exchange = Exchange(root / "exchange")
     children = []
+    first_step = root / "first-resumed-step.json"
 
     def spawn(args):
         child = subprocess.Popen(
@@ -60,6 +62,11 @@ def qualify(root: Path, image_id: str) -> dict:
                 *args,
             ],
             stdout=subprocess.DEVNULL,
+            env=(
+                os.environ | {"EVE_FIXTURE_FIRST_STEP_RECEIPT": str(first_step)}
+                if restart_witness and args[0] == "resume"
+                else None
+            ),
         )
         children.append(child)
         return child
@@ -116,12 +123,37 @@ def qualify(root: Path, image_id: str) -> dict:
     try:
         ref = "fixture-resume"
         job = admit(ref)
-        running = wait(ref, lambda r: r["state"] == "running" and (r["completed_steps"] or 0) >= 2)
+        first_observed_step = 1 if restart_witness else 2
+        running = wait(
+            ref,
+            lambda r: (
+                r["state"] == "running" and (r["completed_steps"] or 0) >= first_observed_step
+            ),
+        )
+        if restart_witness:
+            assert running["completed_steps"] == 1
+            observed_since = time.monotonic()
+            running = wait(
+                ref,
+                lambda r: (
+                    r["state"] == "running"
+                    and r["completed_steps"] == 1
+                    and time.monotonic() - observed_since >= 3
+                ),
+            )
         assert click(running, "pause")["state"] == "pausing"
         paused = wait(ref, lambda r: r["state"] == "paused")
         run = Run(work / job["run_ref"] / "trainer")
         step = paused["completed_steps"]
-        assert 2 <= step < 8 and paused["checkpoint_step"] == step and run.state_file.exists()
+        assert first_observed_step <= step < 8
+        assert paused["checkpoint_step"] == step and run.state_file.exists()
+        if restart_witness:
+            import torch
+
+            assert step == 1
+            checkpoint = torch.load(
+                run.directory / "checkpoint.pt", map_location="cpu", weights_only=True
+            )
         for child in children:
             assert child.wait(timeout=30) == 0
         host = supervisor()
@@ -130,6 +162,18 @@ def qualify(root: Path, image_id: str) -> dict:
         completed = wait(ref, lambda r: r["state"] == "completed")
         assert completed["trainer_id"] == paused["trainer_id"] and completed["completed_steps"] == 8
         assert run.control("status")["resumed_from_step"] == step
+        witness_receipt = {}
+        if restart_witness:
+            witness_receipt = json.loads(first_step.read_bytes())
+            before, after = witness_receipt["before"], witness_receipt["after"]
+            expected = adam_snapshot(list(checkpoint["optimizer"]["state"].values()))
+            assert before == expected | {
+                "weights_sha256": tensor_digest(checkpoint["weights"].values())
+            }
+            assert before["steps"] == [1] and after["steps"] == [2]
+            assert before["moments_sha256"] != after["moments_sha256"]
+            assert before["weights_sha256"] != after["weights_sha256"]
+
         adapter = work / job["run_ref"] / "candidate" / "adapter_model.safetensors"
         assert adapter.is_file() and completed["active_seconds"] >= paused["active_seconds"]
         output = root / "private-replayed-cases.json"
@@ -191,6 +235,7 @@ def qualify(root: Path, image_id: str) -> dict:
             "fresh_process_paired_replay_cases": len(packet["predictions"]),
             "candidate_manifest_sha256": receipt_sha,
             "adapter_sha256": hashlib.sha256(adapter.read_bytes()).hexdigest(),
+            **({"first_resumed_optimizer_step": witness_receipt} if restart_witness else {}),
         }
     finally:
         for child in children:
@@ -209,11 +254,14 @@ if __name__ == "__main__":
         parser = argparse.ArgumentParser(description=__doc__)
         parser.add_argument("--receipt", type=Path, required=True)
         parser.add_argument("--image-id", required=True)
+        parser.add_argument("--restart-witness", action="store_true")
         args = parser.parse_args()
         with tempfile.TemporaryDirectory() as temporary:
             with patch(
                 "opentour_training.training.eve_host.BASE_REVISION", "generated-tiny-mistral-cpu"
             ):
-                receipt = qualify(Path(temporary).resolve(), args.image_id)
+                receipt = qualify(
+                    Path(temporary).resolve(), args.image_id, restart_witness=args.restart_witness
+                )
         args.receipt.write_text(json.dumps(receipt, indent=2) + "\n")
         print(json.dumps(receipt))
