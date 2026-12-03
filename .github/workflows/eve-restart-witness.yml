@@ -13,9 +13,16 @@ permissions:
 
 jobs:
   qualify:
-    if: github.ref == 'refs/heads/codex/ope-558-hosted-witness-public'
+    if: >-
+      github.repository == 'kevon-dot/opentour-ai' &&
+      github.ref == 'refs/heads/codex/ope-558-hosted-witness-public' &&
+      github.event_name == 'push' && github.run_attempt == 1 &&
+      github.event.before == '63e0273b636ff42b48f1acf01284c555f8aae339'
     runs-on: ubuntu-24.04
     timeout-minutes: 40
+    permissions:
+      contents: read
+      packages: write
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
         with:
@@ -166,41 +173,6 @@ jobs:
             ${{ runner.temp }}/restart-witness/cpu/worker.json
           if-no-files-found: error
           retention-days: 7
-      - name: Retain the exact qualified OCI archive
-        if: >-
-          github.event_name == 'push' && github.run_attempt == 1 &&
-          github.event.before == '63e0273b636ff42b48f1acf01284c555f8aae339'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: eve-restart-witness-oci-${{ github.sha }}
-          path: ${{ runner.temp }}/restart-witness/restart-witness.oci.tar
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 1
-
-  retain-in-ghcr:
-    needs: qualify
-    if: >-
-      github.repository == 'kevon-dot/opentour-ai' &&
-      github.ref == 'refs/heads/codex/ope-558-hosted-witness-public' &&
-      github.event_name == 'push' && github.run_attempt == 1 &&
-      github.event.before == '63e0273b636ff42b48f1acf01284c555f8aae339'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    permissions:
-      contents: read
-      packages: write
-    steps:
-      - name: Fetch the same-run proof
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
-        with:
-          name: eve-restart-witness-proof-${{ github.sha }}
-          path: ${{ runner.temp }}/qualified-witness
-      - name: Fetch the same-run exact archive
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
-        with:
-          name: eve-restart-witness-oci-${{ github.sha }}
-          path: ${{ runner.temp }}/qualified-witness
       - name: Prepare the OCI transport tool
         run: |
           set -euo pipefail
@@ -215,7 +187,7 @@ jobs:
         run: |
           set -euo pipefail
           umask 077
-          cd "$RUNNER_TEMP/qualified-witness"
+          cd "$RUNNER_TEMP/restart-witness"
           sha256sum -c --strict SHA256SUMS
           archive=restart-witness.oci.tar
           [[ "$(stat -c '%s' "$archive")" == "$(cat OCI_BYTES)" ]]
@@ -255,6 +227,7 @@ jobs:
           mkdir "$RUNNER_TEMP/registry-proof"
           jq -n --arg source "$GITHUB_SHA" --arg run "$GITHUB_RUN_ID" --arg tag "$tag" --arg ref "$repository@$manifest" --arg config "$config"             '{source_commit:$source,run_id:$run,tag:$tag,manifest_reference:$ref,image_config_digest:$config,state:"retained_digest_verified"}' > "$RUNNER_TEMP/registry-proof/registry.json"
           cp identity.json registry-manifest.json registry-config.json "$RUNNER_TEMP/registry-proof/"
+          rm "$archive"
           (cd "$RUNNER_TEMP/registry-proof" && sha256sum ./*.json > SHA256SUMS)
           printf 'Retained tested witness `%s@%s`\n' "$repository" "$manifest" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
