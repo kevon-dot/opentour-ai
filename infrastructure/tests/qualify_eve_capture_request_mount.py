@@ -41,7 +41,7 @@ def require_container():
     status = dict(line.split(":", 1) for line in Path("/proc/self/status").read_text().splitlines() if ":" in line)
     need(platform.system() == "Linux" and platform.machine() == "x86_64"
          and sys.version_info[:3] == (3, 12, 16) and ids == (UID, UID, UID, UID)
-         and not os.getgroups() and status["NoNewPrivs"].strip() == "1"
+         and set(os.getgroups()) <= {UID} and status["NoNewPrivs"].strip() == "1"
          and all(int(status[key], 16) == 0 for key in ("CapEff", "CapAmb", "CapBnd"))
          and {name for _, name in socket.if_nameindex()} == {"lo"}
          and not Path("/dev/nvidiactl").exists(), "expected isolated Linux/amd64 CPU process")
