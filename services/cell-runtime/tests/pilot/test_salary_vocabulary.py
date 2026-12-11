@@ -32,7 +32,8 @@ def _jsonl(*rows: dict[str, Any]) -> bytes:
 def _row(identity: str, description: str, countries: list[str], **extra: Any) -> dict[str, Any]:
     return {
         "listing_id": identity,
-        "input_version": "synthetic-v1",
+        "input_version": hashlib.sha256(f"fictional snapshot {identity}".encode()).hexdigest(),
+        "title": "Fictional compatibility role",
         "description_text": description,
         "countries": countries,
         **extra,
@@ -126,7 +127,7 @@ def test_invalid_vocabulary_fails_closed(payload: bytes) -> None:
         read_vocabulary(payload)
 
 
-def test_configured_scope_still_rejects_unlisted_structured_currency() -> None:
+def test_configured_scope_never_emits_unlisted_structured_currency() -> None:
     vocabulary = read_vocabulary(_jsonl(_INVENTED_VOCABULARY))
     source = _jsonl(
         _row(
@@ -142,8 +143,9 @@ def test_configured_scope_still_rejects_unlisted_structured_currency() -> None:
             },
         )
     )
-    with pytest.raises(SalaryBatchError, match="^invalid_band$"):
-        predict_jsonl(source, vocabulary)
+    prediction = json.loads(predict_jsonl(source, vocabulary))
+    assert prediction["status"] == "review"
+    assert prediction["salary_bands"] == []
 
 
 def test_cli_binds_private_vocabulary_before_opening_input(tmp_path: Path) -> None:

@@ -1,4 +1,4 @@
-"""Pure salary extraction under the provisional, invented-fixture policy.
+"""Pure salary extraction for local listing snapshots.
 
 The runner validates snapshot shape and structured salary types before calling
 ``extract``. This module reads no files and uses no model or external service.
@@ -12,6 +12,8 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any
+
+from opentour_cell.pilot.salary_vendor import StructuredSalaryError, captured_salary_bands
 
 _COUNTRIES = {
     "australia": "AU",
@@ -28,10 +30,11 @@ _COUNTRIES = {
     "spain": "ES",
     "sweden": "SE",
     "switzerland": "CH",
+    "uk": "GB",
     "united kingdom": "GB",
     "united states": "US",
 }
-_REGIONS = {"british columbia": ("CA", "British Columbia"), "ontario": ("CA", "Ontario")}
+_REGIONS = {"british columbia": "CA", "ontario": "CA"}
 SUPPORTED_COUNTRIES = frozenset(_COUNTRIES.values())
 SUPPORTED_CURRENCIES = frozenset({"AUD", "CAD", "CHF", "DKK", "EUR", "GBP", "NOK", "SEK", "USD"})
 # The alpha-2 column only, from the public-domain IANA tzdata iso3166.tab shipped
@@ -89,6 +92,8 @@ _SCALE_EXPONENTS = {"k": 3, "m": 6}
 _TRANSLATE = str.maketrans({"\u00a0": " ", "\u202f": " ", "–": "-", "—": "-"})
 _CLAUSES = re.compile(r"[;\r\n]+|\.(?=\s|$)")
 _NAMED_TIER = re.compile(r"(Tier [^,:|]{1,80}),\s*(Level [0-9]{1,3})", re.IGNORECASE)
+_STRUCTURED_LOCATION = re.compile(r"(?:Tier|Zone) [^,:|]{1,80}", re.IGNORECASE)
+_STRUCTURED_LEVEL = re.compile(r"Level [0-9]{1,3}", re.IGNORECASE)
 _ANCILLARY = re.compile(
     r"(?:(?:annual |performance )*bonus|ote|stipends?|"
     r"(?:(?:relocation|equipment|travel|housing) )?allowances?|commissions?|equity)\b",
@@ -200,7 +205,8 @@ def _scope(header: str, countries: list[str], vocabulary: Vocabulary) -> _Tier:
     country = header if header in vocabulary.countries else _COUNTRIES.get(folded)
     location = None
     if folded in _REGIONS:
-        country, location = _REGIONS[folded]
+        country = _REGIONS[folded]
+        location = header
     if country:
         if country not in vocabulary.countries:
             raise _Review("ambiguous_scope")
@@ -335,27 +341,102 @@ def _nonbase_heading(heading: str) -> bool:
     )
 
 
-def _bands(row: dict[str, Any], vocabulary: Vocabulary) -> list[_Band]:
-    bands: dict[_Tier, _Band] = {}
-    countries = row.get("countries", [])
-    if structured := row.get("structured_salary"):
-        country = structured["country"]
+def _country_codes(row: dict[str, Any]) -> list[str]:
+    return list(dict.fromkeys(row.get("countries", [])))
+
+
+def _structured_scope(
+    country: object, title: str | None, countries: list[str], vocabulary: Vocabulary
+) -> _Tier:
+    if country is not None:
+        if not isinstance(country, str) or country not in vocabulary.countries:
+            raise _Review("ambiguous_scope")
         if countries and country not in countries:
             raise _Review("conflicting_scope")
-        bands[country, None, None] = {
-            **{key: structured[key] for key in ("country", "min", "max", "currency", "period")},
-            "source": "structured_salary",
-            "evidence": "/structured_salary",
-            "location_label": None,
-            "level_label": None,
-        }
+        return country, None, None
+    if title:
+        sole_country = countries[0] if len(countries) == 1 else None
+        if named := _NAMED_TIER.fullmatch(title):
+            return sole_country, named[1], named[2]
+        if _STRUCTURED_LOCATION.fullmatch(title):
+            return sole_country, title, None
+        if _STRUCTURED_LEVEL.fullmatch(title):
+            return sole_country, None, title
+    return _scope(title or "", countries, vocabulary)
 
+
+def _structured_bound(value: object) -> Decimal | None:
+    if value is None:
+        return None
+    if not isinstance(value, (int, Decimal)) or isinstance(value, bool):
+        raise _Review("ambiguous_amount")
+    amount = Decimal(value)
+    if not amount.is_finite() or not MONEY_MIN <= amount < MONEY_MAX_EXCLUSIVE:
+        raise _Review("ambiguous_amount")
+    return amount
+
+
+def _tier_key(tier: _Tier) -> _Tier:
+    country, location, level = tier
+    return country, location.casefold() if location else None, level.casefold() if level else None
+
+
+def _store_band(bands: dict[_Tier, _Band], tier: _Tier, band: _Band) -> None:
+    key = _tier_key(tier)
+    if (previous := bands.get(key)) is None:
+        bands[key] = band
+    elif _salary_values(previous) != _salary_values(band):
+        raise _Review("conflicting_bands")
+
+
+def _ordered_bands(bands: dict[_Tier, _Band]) -> list[_Band]:
+    ordered_keys = sorted(bands, key=lambda tier: tuple(part or "" for part in tier))
+    return [bands[key] for key in ordered_keys]
+
+
+def normalized_structured_bands(row: dict[str, Any], vocabulary: Vocabulary) -> list[_Band]:
+    """Normalize captured base pay and retain its exact source path."""
+    countries = _country_codes(row)
+    bands: dict[_Tier, _Band] = {}
+    for captured in captured_salary_bands(row.get("structured_salary")):
+        country, location, level = _structured_scope(
+            captured.country, captured.tier_title, countries, vocabulary
+        )
+        currency, period = captured.currency, captured.period
+        if not isinstance(currency, str) or currency not in vocabulary.currencies:
+            raise _Review("ambiguous_currency")
+        if not isinstance(period, str) or period not in SUPPORTED_PERIODS:
+            raise _Review("unsupported_structured_period")
+        lower, upper = _structured_bound(captured.lower), _structured_bound(captured.upper)
+        if (lower is None and upper is None) or (
+            lower is not None and upper is not None and lower > upper
+        ):
+            raise _Review("ambiguous_amount")
+        _store_band(
+            bands,
+            (country, location, level),
+            {
+                "country": country,
+                "min": lower,
+                "max": upper,
+                "currency": currency,
+                "period": period,
+                "source": "structured",
+                "evidence": captured.evidence,
+                "location_label": location,
+                "level_label": level,
+            },
+        )
+    return _ordered_bands(bands)
+
+
+def _bands(row: dict[str, Any], vocabulary: Vocabulary) -> list[_Band]:
+    bands: dict[_Tier, _Band] = {}
+    countries = _country_codes(row)
     unresolved_table = False
     saw_untiered_summary = False
     saw_explicit_tier = False
-    corroborated_net = False
-    corroborated_base = False
-    different_base = False
+    net_bands: dict[_Tier, set[tuple[Decimal | None, Decimal | None, str, str]]] = {}
     eligible = _eligible_pattern(vocabulary)
     description = row["description_text"]
     clauses = [
@@ -442,7 +523,7 @@ def _bands(row: dict[str, Any], vocabulary: Vocabulary) -> list[_Band]:
         if _NET_HEADING.fullmatch(header):
             header = ""
         if match and (_is_net_only(match, pay_header) or net_header):
-            if structured:
+            if row.get("structured_salary") is not None:
                 try:
                     net_tier, net_currency = _scope_and_currency(
                         match, header, countries, vocabulary, pay_header=bool(pay_header)
@@ -451,10 +532,7 @@ def _bands(row: dict[str, Any], vocabulary: Vocabulary) -> list[_Band]:
                 except _Review:
                     pass
                 else:
-                    if net_tier == (structured["country"], None, None) and _salary_values(
-                        net_band
-                    ) == _salary_values(structured):
-                        corroborated_net = True
+                    net_bands.setdefault(_tier_key(net_tier), set()).add(_salary_values(net_band))
             continue
         if has_table_delimiter or (unresolved_table and not header):
             raise _Review("ambiguous_scope")
@@ -479,31 +557,22 @@ def _bands(row: dict[str, Any], vocabulary: Vocabulary) -> list[_Band]:
         band = _text_band(match, tier, currency, evidence)
         if header:
             saw_explicit_tier = True
-        country, location, level = tier
-        key = (
-            country,
-            location.casefold() if location else None,
-            level.casefold() if level else None,
-        )
-        previous = bands.get(key)
-        if previous is None:
-            bands[key] = band
-        elif previous["source"] == "structured_salary":
-            if _salary_values(previous) == _salary_values(band):
-                corroborated_base = True
-            else:
-                different_base = True
-        elif _salary_values(previous) != _salary_values(band):
-            raise _Review("conflicting_bands")
+        _store_band(bands, tier, band)
 
-    if structured and corroborated_net and not corroborated_base:
-        if different_base:
-            raise _Review("conflicting_bands")
-        del bands[structured["country"], None, None]
     if saw_untiered_summary and not saw_explicit_tier:
         raise _Review("ambiguous_scope")
-    ordered_keys = sorted(bands, key=lambda tier: tuple(part or "" for part in tier))
-    return [bands[key] for key in ordered_keys]
+    if bands:
+        return _ordered_bands(bands)
+
+    # Only a listing with no accepted text band reaches structured fallback.
+    return [
+        band
+        for band in normalized_structured_bands(row, vocabulary)
+        if _salary_values(band)
+        not in net_bands.get(
+            _tier_key((band["country"], band["location_label"], band["level_label"])), set()
+        )
+    ]
 
 
 def extract(row: dict[str, Any], vocabulary: Vocabulary = DEFAULT_VOCABULARY) -> dict[str, Any]:
@@ -511,7 +580,7 @@ def extract(row: dict[str, Any], vocabulary: Vocabulary = DEFAULT_VOCABULARY) ->
     reason: str | None
     try:
         bands = _bands(row, vocabulary)
-    except _Review as error:
+    except (_Review, StructuredSalaryError) as error:
         status, reason, bands = "review", str(error), []
     else:
         status, reason = ("ok", None) if bands else ("no_salary", "no_eligible_pay")
