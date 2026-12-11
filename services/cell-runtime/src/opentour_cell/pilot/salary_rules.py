@@ -65,8 +65,9 @@ _NET_HEADING = re.compile(
 )
 _MINIMUM_PLUS = re.compile(r"minimum wage\s+(?:plus\b|\+)", re.IGNORECASE)
 _RETRO_NONBASE = re.compile(
-    r"(?:(?:this|that|the (?:stated|above) (?:amount|pay))\s+is\s+(?:net(?:\s+only)?|ote)"
-    r"|(?:(?:this|that)(?:\s+(?:amount|pay))?\s+)?includes\s+(?:bonus|commission|equity))",
+    r"(?:(?:this|that|the (?:stated|above) (?:amount|pay))\s+is\s+(?:net(?:\s+(?:only|pay))?|ote)"
+    r"|(?:(?:this|that)(?:\s+(?:amount|pay))?\s+)?includes\s+"
+    r"(?:(?:(?:annual|performance)\s+)?bonus|commission|equity))",
     re.IGNORECASE,
 )
 _CUE = r"(?:base\s+pay|base\s+salary|salary|salaire|pay)"
@@ -237,6 +238,14 @@ def _clause_spans(text: str) -> Iterator[tuple[int, int]]:
     yield start, len(text)
 
 
+def _nonbase_heading(heading: str) -> bool:
+    return bool(
+        _ANCILLARY.fullmatch(heading)
+        or _NET_HEADING.fullmatch(heading)
+        or _MINIMUM_PLUS.match(heading)
+    )
+
+
 def _bands(row: dict[str, Any]) -> list[_Band]:
     bands: dict[_Tier, _Band] = {}
     countries = row.get("countries", [])
@@ -284,7 +293,10 @@ def _bands(row: dict[str, Any]) -> list[_Band]:
         ):
             heading = header or view
             new_pay_header = _PAY_HEADER.fullmatch(heading)
-            if pending_heading and new_pay_header and not new_pay_header["basis"]:
+            if pending_heading and (
+                _nonbase_heading(pending_heading[0])
+                or (new_pay_header and not new_pay_header["basis"])
+            ):
                 heading_interrupted = True
             else:
                 pending_heading = (heading, start)
@@ -312,12 +324,7 @@ def _bands(row: dict[str, Any]) -> list[_Band]:
             attached_header, heading_start = pending_heading
             pending_heading = None
             if heading_interrupted:
-                if (
-                    not header
-                    or _ANCILLARY.fullmatch(attached_header)
-                    or _NET_HEADING.fullmatch(attached_header)
-                    or _MINIMUM_PLUS.match(attached_header)
-                ):
+                if not header or _nonbase_heading(attached_header):
                     raise _Review("ambiguous_scope")
                 attached_header = ""
             elif not header:
