@@ -1,0 +1,85 @@
+"""Invented guard cases for provisional heading and compensation handling."""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+import pytest
+from opentour_cell.pilot.salary_runner import predict_jsonl
+
+
+def _snapshot(
+    description: str, *countries: str, structured_salary: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    row: dict[str, Any] = {
+        "listing_id": "invented-heading",
+        "input_version": "draft-v1",
+        "description_text": description,
+        "countries": list(countries),
+    }
+    if structured_salary is not None:
+        row["structured_salary"] = structured_salary
+    encoded = (json.dumps(row) + "\n").encode()
+    result: dict[str, Any] = json.loads(predict_jsonl(encoded))
+    return result
+
+
+@pytest.mark.parametrize(
+    ("description", "country"),
+    [
+        ("Commission:\nEUR 620 per week", "IE"),
+        ("Minimum wage plus increments:\nEUR 15 per hour", "IE"),
+        ("Net compensation:\nEUR 2,850 per month", "FR"),
+        ("France: EUR 73k per year. This is net.", "FR"),
+        ("France: EUR 80k per year. Includes commission.", "FR"),
+        ("Ireland: EUR 79k per year. This is OTE.", "IE"),
+        ("Canada:\nUSD 71k per year", "US"),
+        ("Australia:\n$82k per year", "US"),
+    ],
+)
+def test_unclear_or_non_base_heading_cannot_emit_a_base_band(
+    description: str, country: str
+) -> None:
+    result = _snapshot(description, country)
+    assert result["status"] in {"review", "no_salary"}
+    assert result["salary_bands"] == []
+
+
+@pytest.mark.parametrize(
+    ("description", "country", "location", "level"),
+    [
+        ("Ontario:\nCAD 61 per hour", "CA", "Ontario", None),
+        ("Tier Birch, Level 4:\nEUR 67k per year", "FR", "Tier Birch", "Level 4"),
+    ],
+)
+def test_adjacent_explicit_heading_is_preserved_in_band(
+    description: str, country: str, location: str, level: str | None
+) -> None:
+    result = _snapshot(description, country)
+    assert result["status"] == "ok"
+    (band,) = result["salary_bands"]
+    assert (band["location_label"], band["level_label"]) == (location, level)
+    assert band["evidence"] in description
+
+
+def test_unsupported_currency_suffix_is_review_when_pay_is_visible() -> None:
+    result = _snapshot("France: 66 000 EUR per year", "FR")
+    assert result["status"] == "review"
+    assert result["salary_bands"] == []
+
+
+def test_exact_structured_duplicate_of_net_pay_does_not_supply_base_pay() -> None:
+    result = _snapshot(
+        "France: EUR 2,940 per month (net)",
+        "FR",
+        structured_salary={
+            "country": "FR",
+            "min": 2940,
+            "max": 2940,
+            "currency": "EUR",
+            "period": "monthly",
+        },
+    )
+    assert result["status"] in {"review", "no_salary"}
+    assert result["salary_bands"] == []
