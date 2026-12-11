@@ -105,14 +105,20 @@ _TOTAL_CASH_HEADING = re.compile(
     re.IGNORECASE,
 )
 _RETRO_PAY_REFERENCE = (
-    r"(?:(?:this|that)(?:\s+(?:figure|range|amount|pay))?"
+    r"(?:(?:this|that)\s+(?:figure|range|amount|pay)"
     r"|the\s+(?:(?:stated|above)\s+)?(?:figure|range|amount|pay)(?:\s+above)?)"
 )
-_RETRO_ANCILLARY = r"(?:(?:(?:annual|performance)\s+)?bonus|commission|equity)"
-_RETRO_NONBASE = re.compile(rf"includes\s+{_RETRO_ANCILLARY}", re.IGNORECASE)
+_RETRO_REFERENCE = rf"(?:this|that|{_RETRO_PAY_REFERENCE})"
+_RETRO_ANCILLARY = r"(?:(?:(?:annual|performance)\s+)?bonus(?:es)?|commissions?|equity)"
+_RETRO_NONBASE = re.compile(
+    rf"(?:(?:{_RETRO_REFERENCE}\s+)?includes\s+{_RETRO_ANCILLARY}"
+    rf"|{_RETRO_REFERENCE}\s+(?:is\s+(?:net(?:\s+(?:only|pay|salary))?|ote)"
+    rf"|(?:is|represents|reflects)\s+{_TOTAL_CASH_HEADING.pattern}))",
+    re.IGNORECASE,
+)
 _RETRO_REFERENCED_NONBASE = re.compile(
     rf"{_RETRO_PAY_REFERENCE}\s+(?:(?:is|represents|reflects)\s+{_TOTAL_CASH}"
-    rf"|is\s+(?:net(?:\s+(?:only|pay))?|ote)\b|includes\s+{_RETRO_ANCILLARY}\b)",
+    rf"|is\s+(?:net\s+(?:only|pay|salary)|ote)\b|includes\s+{_RETRO_ANCILLARY}\b)",
     re.IGNORECASE,
 )
 _CUE = r"(?:base\s+pay|base\s+salary|salary|salaire|pay)"

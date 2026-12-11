@@ -62,6 +62,15 @@ def test_unclear_or_non_base_heading_cannot_emit_a_base_band(
             "Ontario: CAD 75k–94k per year. The stated range includes commission on each sale.",
             "CA",
         ),
+        (
+            "Ireland: EUR 67,190–84,980 per year. "
+            "The stated amount includes commissions for early renewals.",
+            "IE",
+        ),
+        (
+            "France: EUR 71k–86k per year. That range includes performance bonuses each quarter.",
+            "FR",
+        ),
     ],
 )
 def test_retrospective_nonbase_statement_marks_previous_range_for_review(
@@ -121,10 +130,18 @@ def test_subjectless_commission_detail_does_not_qualify_base_salary() -> None:
     assert (band["min"], band["max"], band["evidence"]) == (58000, 63000, base)
 
 
-@pytest.mark.parametrize("question", ["What is total cash compensation?", "What is net pay?"])
-def test_general_pay_question_does_not_qualify_base_salary(question: str) -> None:
+@pytest.mark.parametrize(
+    "other_sentence",
+    [
+        "What is total cash compensation?",
+        "What is net pay?",
+        "This is net new headcount for the Dublin office.",
+        "This figure is net new headcount for the Dublin office.",
+    ],
+)
+def test_unrelated_statement_does_not_qualify_base_salary(other_sentence: str) -> None:
     base = "Ireland: base salary EUR 58k–63k per year"
-    result = _snapshot(f"{base}. {question}", "IE")
+    result = _snapshot(f"{base}. {other_sentence}", "IE")
     assert result["status"] == "ok"
     (band,) = result["salary_bands"]
     assert (band["min"], band["max"], band["evidence"]) == (58000, 63000, base)
