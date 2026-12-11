@@ -60,6 +60,15 @@ def test_unclear_or_non_base_heading_cannot_emit_a_base_band(
         ),
         ("Total cash compensation:\nUnited Kingdom: GBP 70,800–84,400 per year", "GB"),
         (
+            "Total cash compensation (includes commission):\nUnited Kingdom: GBP 72k–86k per year",
+            "GB",
+        ),
+        (
+            "Total cash compensation, which includes performance bonuses:\n"
+            "United Kingdom: GBP 72k–86k per year",
+            "GB",
+        ),
+        (
             "Ireland: EUR 60k–65k per year. "
             "This figure is total cash compensation, which includes performance bonuses.",
             "IE",

@@ -326,7 +326,7 @@ def _nonbase_heading(heading: str) -> bool:
         _ANCILLARY.fullmatch(heading)
         or _NET_HEADING.fullmatch(heading)
         or _MINIMUM_PLUS.match(heading)
-        or _TOTAL_CASH_HEADING.fullmatch(heading)
+        or _TOTAL_CASH_HEADING.match(heading)
     )
 
 
@@ -418,7 +418,7 @@ def _bands(row: dict[str, Any], vocabulary: Vocabulary) -> list[_Band]:
 
         if _MINIMUM_PLUS.match(attached_header) or _MINIMUM_PLUS.match(header or text):
             raise _Review("unsupported_pay_syntax")
-        if _TOTAL_CASH_HEADING.fullmatch(attached_header) or _TOTAL_CASH_HEADING.fullmatch(header):
+        if _TOTAL_CASH_HEADING.match(attached_header) or _TOTAL_CASH_HEADING.match(header):
             raise _Review("unsupported_pay_syntax")
         if _ANCILLARY.fullmatch(attached_header):
             if pay_header or re.match(r"(?:gross\s+|base\s+(?:pay|salary))", text, re.IGNORECASE):
