@@ -88,6 +88,7 @@ def test_reproducible_salary_kit_and_isolated_replay(tmp_path: Path) -> None:
         "opentour_cell/pilot/__init__.py",
         "opentour_cell/pilot/salary_rules.py",
         "opentour_cell/pilot/salary_runner.py",
+        "opentour_cell/pilot/salary_vendor.py",
     }
     with ZipFile(BytesIO(payload)) as archive:
         assert archive.namelist() == ["PROVENANCE.json", "SHA256SUMS", "opentour-salary.pyz"]
@@ -121,8 +122,14 @@ def test_reproducible_salary_kit_and_isolated_replay(tmp_path: Path) -> None:
     inbox.mkdir(mode=0o700)
     row = {
         "listing_id": "fictional-kit-case",
-        "input_version": "v1",
-        "description_text": "Ireland: base pay EUR 54k per year",
+        "input_version": hashlib.sha256(b"fictional kit snapshot").hexdigest(),
+        "title": "Fictional boat dispatcher",
+        "description_text": "Schedules boat departures.",
+        "location_text": None,
+        "countries": ["IE"],
+        "structured_salary": {
+            "baseSalary": {"currency": "EUR", "value": {"value": 54000, "unitText": "YEAR"}}
+        },
     }
     source = (json.dumps(row) + "\n").encode("utf-8")
     input_file = inbox / "invented.jsonl"
@@ -149,3 +156,5 @@ def test_reproducible_salary_kit_and_isolated_replay(tmp_path: Path) -> None:
     assert prediction["listing_id"] == row["listing_id"]
     assert prediction["status"] == "ok"
     assert prediction["salary_bands"][0]["min"] == 54000
+    assert prediction["salary_bands"][0]["source"] == "structured"
+    assert prediction["salary_bands"][0]["evidence"] == "/structured_salary/baseSalary/value"
