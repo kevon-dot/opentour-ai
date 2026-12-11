@@ -17,8 +17,8 @@ from opentour_cell.pilot import salary_runner
 from opentour_cell.pilot.salary_runner import SalaryBatchError, predict_jsonl, run_batch
 
 FIXTURES = Path(__file__).parent / "fixtures"
-SOURCE = FIXTURES / "joa_salary_invented_input.jsonl"
-GOLD = FIXTURES / "joa_salary_invented_expected.jsonl"
+SOURCE = FIXTURES / "joa_salary_invented_input.json"
+GOLD = FIXTURES / "joa_salary_invented_expected.json"
 
 
 def _line(**fields: Any) -> bytes:
@@ -35,6 +35,14 @@ def _records(payload: bytes) -> list[Any]:
     return [
         json.loads(line, parse_float=Decimal, parse_int=Decimal) for line in payload.splitlines()
     ]
+
+
+def _fixture_jsonl(path: Path) -> bytes:
+    """Generate the runner's wire framing from an invented JSON array."""
+    rows = json.loads(path.read_bytes())
+    return "".join(
+        json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n" for row in rows
+    ).encode()
 
 
 def _digest(payload: bytes) -> str:
@@ -55,13 +63,13 @@ def inbox(tmp_path: Path) -> Path:
 
 
 def test_all_invented_gold_records_and_canonical_output() -> None:
-    raw = SOURCE.read_bytes()
+    raw = _fixture_jsonl(SOURCE)
     lines = raw.splitlines(keepends=True)
-    expected = _records(GOLD.read_bytes())
+    expected = _records(_fixture_jsonl(GOLD))
     original = predict_jsonl(raw)
     assert len(expected) == 21
     assert _records(original) == expected
-    gold_lines = [json.loads(line) for line in GOLD.read_bytes().splitlines()]
+    gold_lines = json.loads(GOLD.read_bytes())
     gold_bytes = "".join(
         json.dumps(row, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n"
         for row in gold_lines
@@ -154,7 +162,7 @@ def test_review_findings_never_emit_an_unsupported_band(text: str) -> None:
 
 
 def test_cli_normal_entry_is_local_and_reports_only_count(inbox: Path) -> None:
-    raw = SOURCE.read_bytes()
+    raw = _fixture_jsonl(SOURCE)
     _private_write(inbox / "input.jsonl", raw)
     result = subprocess.run(
         [
@@ -179,7 +187,7 @@ def test_cli_normal_entry_is_local_and_reports_only_count(inbox: Path) -> None:
     assert result.stderr == ""
     output = inbox / "predictions.jsonl"
     assert stat.S_IMODE(output.stat().st_mode) == 0o600
-    assert _records(output.read_bytes()) == _records(GOLD.read_bytes())
+    assert _records(output.read_bytes()) == _records(_fixture_jsonl(GOLD))
     assert sorted(p.name for p in inbox.iterdir()) == ["input.jsonl", "predictions.jsonl"]
 
 
@@ -219,13 +227,13 @@ def test_cli_runs_in_stdlib_only_zip_with_content_free_errors(inbox: Path) -> No
     )
     assert (failed.returncode, failed.stdout, failed.stderr) == (1, "", "unknown_field row=1\n")
     assert not (inbox / "predictions.jsonl").exists()
-    approved = SOURCE.read_bytes()
+    approved = _fixture_jsonl(SOURCE)
     _private_write(inbox / "input.jsonl", approved)
     shown = subprocess.run(
         [*invocation, _digest(approved)], capture_output=True, text=True, check=True
     )
     assert shown.stdout == "predictions_written rows=21\n" and shown.stderr == ""
-    assert _records((inbox / "predictions.jsonl").read_bytes()) == _records(GOLD.read_bytes())
+    assert _records((inbox / "predictions.jsonl").read_bytes()) == _records(_fixture_jsonl(GOLD))
 
 
 def test_manifest_mismatch_and_last_row_failure_leave_no_output(inbox: Path) -> None:
