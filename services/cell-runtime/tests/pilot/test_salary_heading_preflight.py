@@ -53,6 +53,23 @@ def test_unclear_or_non_base_heading_cannot_emit_a_base_band(
 @pytest.mark.parametrize(
     ("description", "country"),
     [
+        ("France: EUR 71k–86k per year. This figure is net pay.", "FR"),
+        ("Ireland: EUR 69k–81k per year. The stated range is OTE.", "IE"),
+        ("Ontario: CAD 75k–94k per year. The above amount includes commission.", "CA"),
+    ],
+)
+def test_retrospective_nonbase_statement_marks_previous_range_for_review(
+    description: str, country: str
+) -> None:
+    result = _snapshot(description, country)
+    assert result["status"] == "review"
+    assert result["reason_code"] == "unsupported_pay_syntax"
+    assert result["salary_bands"] == []
+
+
+@pytest.mark.parametrize(
+    ("description", "country"),
+    [
         (
             "United Kingdom: GBP 72,400–87,800 per year. "
             "This figure is total cash compensation, inclusive of commission.",
@@ -90,9 +107,10 @@ def test_base_salary_with_separate_allowance_stays_eligible() -> None:
     assert (band["min"], band["max"], band["evidence"]) == (71400, 83400, base)
 
 
-def test_general_total_cash_question_does_not_qualify_base_salary() -> None:
+@pytest.mark.parametrize("question", ["What is total cash compensation?", "What is net pay?"])
+def test_general_pay_question_does_not_qualify_base_salary(question: str) -> None:
     base = "Ireland: base salary EUR 58k–63k per year"
-    result = _snapshot(f"{base}. What is total cash compensation?", "IE")
+    result = _snapshot(f"{base}. {question}", "IE")
     assert result["status"] == "ok"
     (band,) = result["salary_bands"]
     assert (band["min"], band["max"], band["evidence"]) == (58000, 63000, base)
