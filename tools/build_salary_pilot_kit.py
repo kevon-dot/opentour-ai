@@ -9,9 +9,9 @@ import io
 import json
 import os
 import re
+import secrets
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
 from zipfile import ZIP_STORED, ZipFile, ZipInfo
 
@@ -163,6 +163,42 @@ raise SystemExit(main())
     return _zip(files, executable=executable)
 
 
+def _publish(package: bytes, output: Path) -> None:
+    published = False
+    try:
+        directory = os.open(output.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        try:
+            stage = f".salary-package-{secrets.token_hex(16)}"
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+            staged = os.open(stage, flags, 0o600, dir_fd=directory)
+            try:
+                with os.fdopen(staged, "wb") as stream:
+                    os.fchmod(stream.fileno(), 0o600)
+                    stream.write(package)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.link(
+                    stage,
+                    output.name,
+                    src_dir_fd=directory,
+                    dst_dir_fd=directory,
+                    follow_symlinks=False,
+                )
+                published = True
+            finally:
+                os.unlink(stage, dir_fd=directory)
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    except OSError:
+        code = (
+            "candidate_package_publication_unconfirmed"
+            if published
+            else "candidate_package_publish_failed"
+        )
+        raise BuildError(code) from None
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -172,18 +208,9 @@ def main() -> int:
     args = parser.parse_args()
     try:
         package = build(ROOT, args.revision)
-        with tempfile.TemporaryDirectory(dir=args.output.parent) as scratch:
-            complete = Path(scratch) / "candidate.zip"
-            with complete.open("xb") as stream:
-                os.fchmod(stream.fileno(), 0o600)
-                stream.write(package)
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.link(complete, args.output)
+        _publish(package, args.output)
     except BuildError as error:
         parser.exit(2, f"{error}\n")
-    except OSError:
-        parser.exit(2, "candidate_package_publish_failed\n")
     print(_sha256(package))
     return 0
 

@@ -12,6 +12,52 @@ from io import BytesIO
 from pathlib import Path
 from zipfile import ZipFile
 
+import pytest
+
+from tools import build_salary_pilot_kit as kit
+
+
+@pytest.mark.parametrize(
+    ("failed_sync", "expected_code", "output_exists"),
+    [
+        ("file", "candidate_package_publish_failed", False),
+        ("directory", "candidate_package_publication_unconfirmed", True),
+    ],
+)
+def test_failed_package_sync_withholds_success_digest(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    failed_sync: str,
+    expected_code: str,
+    output_exists: bool,
+) -> None:
+    package = b"invented complete test archive"
+    output = tmp_path / "kit.zip"
+    sync = os.fsync
+    observed = []
+
+    def fail_one_sync(fd: int) -> None:
+        kind = "directory" if stat.S_ISDIR(os.fstat(fd).st_mode) else "file"
+        observed.append(kind)
+        if kind == failed_sync:
+            raise OSError("invented filesystem detail")
+        sync(fd)
+
+    monkeypatch.setattr(kit, "build", lambda root, revision: package)
+    monkeypatch.setattr(kit.os, "fsync", fail_one_sync)
+    monkeypatch.setattr(sys, "argv", ["builder", "--revision", "0" * 40, str(output)])
+    with pytest.raises(SystemExit) as failure:
+        kit.main()
+    assert failure.value.code == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == expected_code + "\n"
+    assert observed == (["file", "directory"] if output_exists else ["file"])
+    assert list(tmp_path.iterdir()) == ([output] if output_exists else [])
+    if output_exists:
+        assert output.read_bytes() == package
+
 
 def test_reproducible_salary_kit_and_isolated_replay(tmp_path: Path) -> None:
     root = Path(__file__).resolve().parents[2]
