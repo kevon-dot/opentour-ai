@@ -71,7 +71,7 @@ _PAY = re.compile(
     rf"(?P<currency>{_CURRENCY})\s*(?P<lower>{_NUM})"
     rf"(?:\s*(?:-|to)\s*(?:(?P<other>{_CURRENCY})\s*)?(?P<upper>{_NUM}))?\s+"
     r"(?P<period>per\s+year|annually|per\s+month|par\s+mois|per\s+hour|hourly)"
-    r"(?:\s+\([^()]*\))?",
+    r"(?:\s+\([1-9][0-9]?\s+hours/week\))?",
     re.IGNORECASE,
 )
 _ENGLISH = re.compile(r"(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]{1,3}(?: [0-9]{3})+|[0-9]+)(?:\.[0-9]+)?")
@@ -176,7 +176,7 @@ def _bands(row: dict[str, Any]) -> list[_Band]:
             "evidence": "/structured_salary",
         }
 
-    follows_table_header = False
+    unresolved_table = False
     for part in _CLAUSES.split(row["description_text"]):
         evidence = part.strip()
         if not evidence:
@@ -186,8 +186,8 @@ def _bands(row: dict[str, Any]) -> list[_Band]:
         if not separator:
             header, text = "", view
         header, text = header.strip(), text.strip()
-        potential_table = "|" in view or (follows_table_header and not header)
-        follows_table_header = "|" in view
+        has_table_delimiter = "|" in view
+        unresolved_table = unresolved_table or has_table_delimiter
 
         pay_header = header.casefold() in _PAY_HEADERS
         if pay_header:
@@ -197,7 +197,7 @@ def _bands(row: dict[str, Any]) -> list[_Band]:
         match = _PAY.fullmatch(text)
         if match is None and not pay_header and not _ELIGIBLE.search(text):
             continue
-        if potential_table:
+        if has_table_delimiter or (unresolved_table and not header):
             raise _Review("ambiguous_scope")
         if match is None:
             raise _Review("unsupported_pay_syntax")
@@ -205,6 +205,9 @@ def _bands(row: dict[str, Any]) -> list[_Band]:
         # Money ambiguity takes precedence over location inference for the same clause.
         currency = _currency(match)
         tier = _scope(header, countries)
+        if header:
+            # Non-pay prose and generic salary labels never resolve a table header.
+            unresolved_table = False
         band = _text_band(match, tier, currency, evidence)
         country, location, level = tier
         key = (

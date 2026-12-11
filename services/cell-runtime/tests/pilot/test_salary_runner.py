@@ -137,6 +137,22 @@ def test_incorrect_evidence_stops_output(monkeypatch: pytest.MonkeyPatch) -> Non
         predict_jsonl(_line())
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Ireland: EUR 90k per year (OTE)",
+        "Ireland: EUR 90k per year (includes commission)",
+        "Ireland: EUR 90k per year (EUR 120k after bonus)",
+        "Germany | Netherlands\nPosition details\nEUR 75k per year",
+    ],
+)
+def test_review_findings_never_emit_an_unsupported_band(text: str) -> None:
+    countries = ["DE"] if text.startswith("Germany") else ["IE"]
+    result = _records(predict_jsonl(_line(description_text=text, countries=countries)))[0]
+    assert result["status"] == "review"
+    assert result["salary_bands"] == []
+
+
 def test_cli_normal_entry_is_local_and_reports_only_count(inbox: Path) -> None:
     raw = SOURCE.read_bytes()
     _private_write(inbox / "input.jsonl", raw)
