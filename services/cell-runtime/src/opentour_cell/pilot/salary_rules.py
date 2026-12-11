@@ -118,7 +118,7 @@ _RETRO_NONBASE = re.compile(
 _RETRO_REFERENCED_NONBASE = re.compile(
     rf"(?:{_RETRO_REFERENCE}\s+(?:is|represents|reflects)\s+{_TOTAL_CASH}"
     rf"|{_RETRO_PAY_REFERENCE}\s+(?:is\s+(?:net\s+(?:only|pay|salary)|ote)\b"
-    rf"|includes\s+{_RETRO_ANCILLARY}\b))",
+    rf"|includes\s+(?:an?\s+)?{_RETRO_ANCILLARY}\b))",
     re.IGNORECASE,
 )
 _CUE = r"(?:base\s+pay|base\s+salary|salary|salaire|pay)"

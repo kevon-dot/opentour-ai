@@ -71,6 +71,11 @@ def test_unclear_or_non_base_heading_cannot_emit_a_base_band(
             "France: EUR 71k–86k per year. That range includes performance bonuses each quarter.",
             "FR",
         ),
+        (
+            "Ireland: EUR 65k–79k per year. "
+            "The stated amount includes an annual bonus based on delivery.",
+            "IE",
+        ),
     ],
 )
 def test_retrospective_nonbase_statement_marks_previous_range_for_review(
@@ -127,9 +132,13 @@ def test_base_salary_with_separate_allowance_stays_eligible() -> None:
     assert (band["min"], band["max"], band["evidence"]) == (71400, 83400, base)
 
 
-def test_subjectless_commission_detail_does_not_qualify_base_salary() -> None:
+@pytest.mark.parametrize(
+    "description",
+    ["Includes commission on each sale.", "Includes an annual bonus based on delivery."],
+)
+def test_subjectless_ancillary_detail_does_not_qualify_base_salary(description: str) -> None:
     base = "Ireland: base salary EUR 58k–63k per year"
-    result = _snapshot(f"{base}. Includes commission on each sale.", "IE")
+    result = _snapshot(f"{base}. {description}", "IE")
     assert result["status"] == "ok"
     (band,) = result["salary_bands"]
     assert (band["min"], band["max"], band["evidence"]) == (58000, 63000, base)
