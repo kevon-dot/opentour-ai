@@ -32,6 +32,7 @@ _COUNTRIES = {
 _REGIONS = {"british columbia": ("CA", "British Columbia"), "ontario": ("CA", "Ontario")}
 SUPPORTED_COUNTRIES = frozenset(_COUNTRIES.values())
 SUPPORTED_CURRENCIES = frozenset({"AUD", "CAD", "CHF", "DKK", "EUR", "GBP", "NOK", "SEK", "USD"})
+_DOLLAR_CURRENCIES = {"AU": "AUD", "CA": "CAD", "US": "USD"}
 MONEY_MIN = Decimal("0.000001")
 MONEY_MAX_EXCLUSIVE = Decimal("1e12")
 MONEY_MAX_DECIMAL_PLACES = 6
@@ -42,19 +43,28 @@ _PERIODS = {
     "par mois": "monthly",
     "per hour": "hourly",
     "hourly": "hourly",
+    "per day": "daily",
+    "daily": "daily",
+    "per week": "weekly",
+    "weekly": "weekly",
 }
 SUPPORTED_PERIODS = frozenset(_PERIODS.values())
+_SCALE_EXPONENTS = {"k": 3, "m": 6}
 _TRANSLATE = str.maketrans({"\u00a0": " ", "\u202f": " ", "–": "-", "—": "-"})
 _CLAUSES = re.compile(r"[;\r\n]+|\.(?=\s|$)")
 _NAMED_TIER = re.compile(r"(Tier [^,:|]{1,80}),\s*(Level [0-9]{1,3})", re.IGNORECASE)
 _ANCILLARY = re.compile(
     r"(?:(?:annual |performance )*bonus|ote|"
-    r"(?:relocation|equipment|travel) allowance|commission|equity)\b",
+    r"stipend|(?:relocation|equipment|travel) allowance|commission|equity)\b",
     re.IGNORECASE,
 )
 _CUE = r"(?:base\s+pay|base\s+salary|salary|salaire|pay)"
-_PAY_HEADERS = frozenset({"base pay", "base salary", "salary", "salaire", "pay"})
-_NUM = r"[0-9]{1,15}(?:[ ,.][0-9]{1,15}){0,14}k?"
+_PAY_HEADER = re.compile(rf"(?:(?P<basis>gross|net)\s+)?{_CUE}", re.IGNORECASE)
+_SUMMARY_HEADER = re.compile(
+    r"overall(?:\s+(?:salary|pay|summary))?(?:\s+range)?|salary\s+summary|untiered\s+summary",
+    re.IGNORECASE,
+)
+_NUM = r"[0-9]{1,15}(?:[ ,.][0-9]{1,15}){0,14}[km]?"
 _CURRENCY = r"[A-Z]{3}|[$€£¥¤]"
 _CURRENCY_MARKER = "|".join(sorted(SUPPORTED_CURRENCIES))
 _ELIGIBLE = re.compile(
@@ -67,10 +77,13 @@ _NO_STATED_PAY = re.compile(
     re.IGNORECASE,
 )
 _PAY = re.compile(
-    rf"(?:(?:remote\s+)?{_CUE}\s+)?(?:(?P<side>up\s+to|from)\s+)?"
+    rf"(?:(?P<leading_basis>gross|net)\s+)?(?:(?:remote\s+)?{_CUE}:?\s+)?"
+    r"(?:(?P<cue_basis>gross|net)\s+)?(?:(?P<side>up\s+to|from)\s+)?"
     rf"(?P<currency>{_CURRENCY})\s*(?P<lower>{_NUM})"
     rf"(?:\s*(?:-|to)\s*(?:(?P<other>{_CURRENCY})\s*)?(?P<upper>{_NUM}))?\s+"
-    r"(?P<period>per\s+year|annually|per\s+month|par\s+mois|per\s+hour|hourly)"
+    r"(?:(?P<amount_basis>gross|net)\s+)?"
+    r"(?P<period>per\s+(?:year|month|hour|day|week)|par\s+mois|annually|hourly|daily|weekly)"
+    r"(?:\s+(?P<trailing_basis>gross|net|\(gross\)|\(net\)))?"
     r"(?:\s+\([1-9][0-9]?\s+hours/week\))?",
     re.IGNORECASE,
 )
@@ -86,8 +99,8 @@ class _Review(ValueError):
 
 
 def _amount(token: str, *, french: bool) -> Decimal:
-    thousands = token.lower().endswith("k")
-    if thousands:
+    scale = _SCALE_EXPONENTS.get(token[-1].lower(), 0)
+    if scale:
         token = token[:-1]
     grammar = _FRENCH if french else _ENGLISH
     if not grammar.fullmatch(token) or sum(char.isdigit() for char in token) > 15:
@@ -96,8 +109,8 @@ def _amount(token: str, *, french: bool) -> Decimal:
     amount = Decimal(token)
     sign, digits, exponent = amount.as_tuple()
     assert isinstance(exponent, int)
-    if thousands:
-        exponent += 3
+    if scale:
+        exponent += scale
         amount = Decimal((sign, digits, exponent))
     if exponent < -MONEY_MAX_DECIMAL_PLACES or not MONEY_MIN <= amount < MONEY_MAX_EXCLUSIVE:
         raise _Review("ambiguous_amount")
@@ -123,27 +136,53 @@ def _scope(header: str, countries: list[str]) -> _Tier:
     return countries[0], None, None
 
 
-def _currency(match: re.Match[str]) -> str:
+def _currency(match: re.Match[str], country: str | None = None) -> str:
     currency = match["currency"].upper()
-    if match["other"] and match["other"].upper() != currency:
+    other = match["other"].upper() if match["other"] else None
+    if "$" in (currency, other):
+        inferred = _DOLLAR_CURRENCIES.get(country or "")
+        if inferred is None:
+            raise _Review("ambiguous_currency")
+        if currency == "$":
+            currency = inferred
+        if other == "$":
+            other = inferred
+    if other and other != currency:
         raise _Review("mixed_currency")
     if currency not in SUPPORTED_CURRENCIES:
         raise _Review("ambiguous_currency")
     return currency
 
 
+def _is_net_only(match: re.Match[str], header: re.Match[str] | None) -> bool:
+    markers = match.group("leading_basis", "cue_basis", "amount_basis", "trailing_basis")
+    bases = {marker.strip("()").lower() for marker in markers if marker}
+    if header and header["basis"]:
+        bases.add(header["basis"].lower())
+    if len(bases) > 1:
+        raise _Review("unsupported_pay_syntax")
+    return "net" in bases
+
+
 def _text_band(match: re.Match[str], tier: _Tier, currency: str, evidence: str) -> _Band:
     unit = " ".join(match["period"].lower().split())
     lower = _amount(match["lower"], french=unit == "par mois")
     upper = lower
-    if match["upper"]:
-        upper = _amount(match["upper"], french=unit == "par mois")
+    if upper_token := match["upper"]:
+        upper = _amount(upper_token, french=unit == "par mois")
         if match["side"] or lower > upper:
             raise _Review("ambiguous_amount")
+        upper_scale = _SCALE_EXPONENTS.get(upper_token[-1].lower(), 0)
+        if upper_scale and match["lower"][-1].lower() not in _SCALE_EXPONENTS:
+            sign, digits, exponent = upper.as_tuple()
+            assert isinstance(exponent, int)
+            # An omitted lower suffix can support two non-descending ranges.
+            if lower <= Decimal((sign, digits, exponent - upper_scale)):
+                raise _Review("ambiguous_amount")
     side = match["side"].lower() if match["side"] else None
 
     country, location, level = tier
-    band: _Band = {
+    return {
         "country": country,
         "min": None if side and side != "from" else lower,
         "max": None if side == "from" else upper,
@@ -151,12 +190,9 @@ def _text_band(match: re.Match[str], tier: _Tier, currency: str, evidence: str) 
         "period": _PERIODS[unit],
         "source": "parsed_description",
         "evidence": evidence,
+        "location_label": location,
+        "level_label": level,
     }
-    if location is not None:
-        band["location_tier"] = location
-    if level is not None:
-        band["level"] = level
-    return band
 
 
 def _salary_values(band: _Band) -> tuple[Decimal | None, Decimal | None, str, str]:
@@ -174,9 +210,13 @@ def _bands(row: dict[str, Any]) -> list[_Band]:
             **{key: structured[key] for key in ("country", "min", "max", "currency", "period")},
             "source": "structured_salary",
             "evidence": "/structured_salary",
+            "location_label": None,
+            "level_label": None,
         }
 
     unresolved_table = False
+    saw_untiered_summary = False
+    saw_explicit_tier = False
     for part in _CLAUSES.split(row["description_text"]):
         evidence = part.strip()
         if not evidence:
@@ -189,7 +229,7 @@ def _bands(row: dict[str, Any]) -> list[_Band]:
         has_table_delimiter = "|" in view
         unresolved_table = unresolved_table or has_table_delimiter
 
-        pay_header = header.casefold() in _PAY_HEADERS
+        pay_header = _PAY_HEADER.fullmatch(header)
         if pay_header:
             header = ""
         if _ANCILLARY.match(text) or _ANCILLARY.fullmatch(header) or _NO_STATED_PAY.fullmatch(text):
@@ -197,18 +237,34 @@ def _bands(row: dict[str, Any]) -> list[_Band]:
         match = _PAY.fullmatch(text)
         if match is None and not pay_header and not _ELIGIBLE.search(text):
             continue
+        if match and _is_net_only(match, pay_header):
+            continue
         if has_table_delimiter or (unresolved_table and not header):
             raise _Review("ambiguous_scope")
         if match is None:
             raise _Review("unsupported_pay_syntax")
+        if _SUMMARY_HEADER.fullmatch(header):
+            saw_untiered_summary = True
+            continue
 
-        # Money ambiguity takes precedence over location inference for the same clause.
-        currency = _currency(match)
-        tier = _scope(header, countries)
+        if "$" in match.group("currency", "other"):
+            try:
+                tier = _scope(header, countries)
+            except _Review as error:
+                if str(error) == "ambiguous_scope":
+                    raise _Review("ambiguous_currency") from None
+                raise
+            currency = _currency(match, tier[0])
+        else:
+            # Explicit currency does not borrow from or depend on the location's default.
+            currency = _currency(match)
+            tier = _scope(header, countries)
         if header:
             # Non-pay prose and generic salary labels never resolve a table header.
             unresolved_table = False
         band = _text_band(match, tier, currency, evidence)
+        if header:
+            saw_explicit_tier = True
         country, location, level = tier
         key = (
             country,
@@ -223,6 +279,8 @@ def _bands(row: dict[str, Any]) -> list[_Band]:
         ) != _salary_values(band):
             raise _Review("conflicting_bands")
 
+    if saw_untiered_summary and not saw_explicit_tier:
+        raise _Review("ambiguous_scope")
     ordered_keys = sorted(bands, key=lambda tier: tuple(part or "" for part in tier))
     return [bands[key] for key in ordered_keys]
 

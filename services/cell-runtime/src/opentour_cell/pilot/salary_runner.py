@@ -44,6 +44,7 @@ _BAD_TEXT = re.compile(r"[\x00\ud800-\udfff]")
 _INPUT_REQUIRED = {"listing_id", "input_version", "description_text"}
 _INPUT_OPTIONAL = {"title", "location_text", "countries", "structured_salary"}
 _BAND = {"country", "min", "max", "currency", "period"}
+_BAND_LABELS = {"location_label", "level_label"}
 _REVIEW_REASONS = {
     "ambiguous_amount",
     "ambiguous_currency",
@@ -237,11 +238,11 @@ def _check_prediction(prediction: Json, source: Json) -> None:
         raise SalaryBatchError("invalid_prediction_status")
     seen = set()
     for value in bands:
-        band = _fields(value, _BAND | {"source", "evidence"}, {"location_tier", "level"})
-        _band(band, allow_country_null=bool(band.get("location_tier") or band.get("level")))
-        for field in ("location_tier", "level"):
-            if field in band and not _text(band[field], nonempty=True):
+        band = _fields(value, _BAND | _BAND_LABELS | {"source", "evidence"}, set())
+        for field in _BAND_LABELS:
+            if band[field] is not None and not _text(band[field], nonempty=True):
                 raise SalaryBatchError("invalid_band")
+        _band(band, allow_country_null=any(band[field] is not None for field in _BAND_LABELS))
         origin, evidence = band["source"], band["evidence"]
         if origin == "parsed_description":
             supported = (
@@ -255,14 +256,14 @@ def _check_prediction(prediction: Json, source: Json) -> None:
                 origin == "structured_salary"
                 and evidence == "/structured_salary"
                 and source.get("structured_salary") == {field: band[field] for field in _BAND}
-                and not {"location_tier", "level"} & band.keys()
+                and all(band[field] is None for field in _BAND_LABELS)
             )
         if not supported:
             raise SalaryBatchError("invalid_evidence")
         tier = (
             band["country"],
-            band.get("location_tier", "").casefold(),
-            band.get("level", "").casefold(),
+            (band["location_label"] or "").casefold(),
+            (band["level_label"] or "").casefold(),
         )
         if tier in seen:
             raise SalaryBatchError("duplicate_prediction_tier")

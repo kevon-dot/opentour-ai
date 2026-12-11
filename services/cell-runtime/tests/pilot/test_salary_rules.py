@@ -24,6 +24,8 @@ def _band(country, lower, upper, currency, period, evidence, **labels):
         "period": period,
         "source": "parsed_description",
         "evidence": evidence,
+        "location_label": None,
+        "level_label": None,
         **labels,
     }
 
@@ -47,7 +49,7 @@ def test_same_country_tiers_keep_their_own_evidence_when_reordered():
     assert result["status"] == "ok"
     assert result["reason_code"] is None
     assert len(result["salary_bands"]) == 2
-    assert {band["location_tier"]: band for band in result["salary_bands"]} == {
+    assert {band["location_label"]: band for band in result["salary_bands"]} == {
         "British Columbia": _band(
             "CA",
             "44.75",
@@ -55,7 +57,7 @@ def test_same_country_tiers_keep_their_own_evidence_when_reordered():
             "CAD",
             "hourly",
             british_columbia,
-            location_tier="British Columbia",
+            location_label="British Columbia",
         ),
         "Ontario": _band(
             "CA",
@@ -64,7 +66,7 @@ def test_same_country_tiers_keep_their_own_evidence_when_reordered():
             "CAD",
             "monthly",
             ontario,
-            location_tier="Ontario",
+            location_label="Ontario",
         ),
     }
 
@@ -83,8 +85,8 @@ def test_equal_amounts_at_distinct_levels_keep_multiplicity_without_repeating_a_
             "EUR",
             "monthly",
             lower,
-            location_tier="Tier Myrtle",
-            level="Level 7",
+            location_label="Tier Myrtle",
+            level_label="Level 7",
         ),
         _band(
             None,
@@ -93,8 +95,8 @@ def test_equal_amounts_at_distinct_levels_keep_multiplicity_without_repeating_a_
             "EUR",
             "monthly",
             upper,
-            location_tier="Tier Myrtle",
-            level="Level 8",
+            location_label="Tier Myrtle",
+            level_label="Level 8",
         ),
     ]
 
@@ -152,7 +154,13 @@ def test_keeps_structured_authority_and_adds_a_distinct_text_geo_band():
 
     assert result["status"] == "ok"
     assert result["salary_bands"] == [
-        {**structured, "source": "structured_salary", "evidence": "/structured_salary"},
+        {
+            **structured,
+            "source": "structured_salary",
+            "evidence": "/structured_salary",
+            "location_label": None,
+            "level_label": None,
+        },
         _band("FR", "4325.49", "5388.51", "EUR", "monthly", france),
     ]
 
@@ -211,7 +219,7 @@ def test_distinguishes_definite_absence_from_unresolved_amounts(description, sta
 
 
 def test_unresolved_country_band_does_not_leak_an_ok_partial_result():
-    description = "Sweden: SEK 45 000–52 000 per month\nCanada: base salary $75k–$82k per year"
+    description = "Sweden: SEK 45 000–52 000 per month\nBase salary $75k–$82k per year"
     result = extract(_snapshot(description, countries=["SE", "CA"]))
 
     _assert_no_bands(result, "review")
