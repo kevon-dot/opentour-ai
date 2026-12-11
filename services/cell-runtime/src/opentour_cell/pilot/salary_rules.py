@@ -108,14 +108,11 @@ _RETRO_PAY_REFERENCE = (
     r"(?:(?:this|that)(?:\s+(?:figure|range|amount|pay))?"
     r"|the\s+(?:(?:stated|above)\s+)?(?:figure|range|amount|pay)(?:\s+above)?)"
 )
-_RETRO_NONBASE = re.compile(
-    rf"(?:{_RETRO_PAY_REFERENCE}\s+is\s+(?:net(?:\s+(?:only|pay))?|ote)"
-    rf"|(?:{_RETRO_PAY_REFERENCE}\s+)?includes\s+"
-    r"(?:(?:(?:annual|performance)\s+)?bonus|commission|equity))",
-    re.IGNORECASE,
-)
-_RETRO_TOTAL_CASH = re.compile(
-    rf"{_RETRO_PAY_REFERENCE}\s+(?:is|represents|reflects)\s+{_TOTAL_CASH}",
+_RETRO_ANCILLARY = r"(?:(?:(?:annual|performance)\s+)?bonus|commission|equity)"
+_RETRO_NONBASE = re.compile(rf"includes\s+{_RETRO_ANCILLARY}", re.IGNORECASE)
+_RETRO_REFERENCED_NONBASE = re.compile(
+    rf"{_RETRO_PAY_REFERENCE}\s+(?:(?:is|represents|reflects)\s+{_TOTAL_CASH}"
+    rf"|is\s+(?:net(?:\s+(?:only|pay))?|ote)\b|includes\s+{_RETRO_ANCILLARY}\b)",
     re.IGNORECASE,
 )
 _CUE = r"(?:base\s+pay|base\s+salary|salary|salaire|pay)"
@@ -464,7 +461,7 @@ def _bands(row: dict[str, Any], vocabulary: Vocabulary) -> list[_Band]:
         if index + 1 < len(clauses):
             following_start, following_end = clauses[index + 1]
             following = description[following_start:following_end].strip()
-            if _RETRO_NONBASE.fullmatch(following) or _RETRO_TOTAL_CASH.match(following):
+            if _RETRO_NONBASE.fullmatch(following) or _RETRO_REFERENCED_NONBASE.match(following):
                 raise _Review("unsupported_pay_syntax")
 
         tier, currency = _scope_and_currency(

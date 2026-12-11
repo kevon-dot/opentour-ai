@@ -56,6 +56,12 @@ def test_unclear_or_non_base_heading_cannot_emit_a_base_band(
         ("France: EUR 71k–86k per year. This figure is net pay.", "FR"),
         ("Ireland: EUR 69k–81k per year. The stated range is OTE.", "IE"),
         ("Ontario: CAD 75k–94k per year. The above amount includes commission.", "CA"),
+        ("France: EUR 71k–86k per year. This figure is net pay after deductions.", "FR"),
+        ("Ireland: EUR 69k–81k per year. That amount is OTE at target.", "IE"),
+        (
+            "Ontario: CAD 75k–94k per year. The stated range includes commission on each sale.",
+            "CA",
+        ),
     ],
 )
 def test_retrospective_nonbase_statement_marks_previous_range_for_review(
@@ -105,6 +111,14 @@ def test_base_salary_with_separate_allowance_stays_eligible() -> None:
     assert result["status"] == "ok"
     (band,) = result["salary_bands"]
     assert (band["min"], band["max"], band["evidence"]) == (71400, 83400, base)
+
+
+def test_subjectless_commission_detail_does_not_qualify_base_salary() -> None:
+    base = "Ireland: base salary EUR 58k–63k per year"
+    result = _snapshot(f"{base}. Includes commission on each sale.", "IE")
+    assert result["status"] == "ok"
+    (band,) = result["salary_bands"]
+    assert (band["min"], band["max"], band["evidence"]) == (58000, 63000, base)
 
 
 @pytest.mark.parametrize("question", ["What is total cash compensation?", "What is net pay?"])
