@@ -39,10 +39,15 @@ def _records(payload: bytes) -> list[Any]:
 
 def _fixture_jsonl(path: Path) -> bytes:
     """Generate the runner's wire framing from an invented JSON array."""
-    rows = json.loads(path.read_bytes())
-    return "".join(
+    fixture = path.read_bytes()
+    rows = json.loads(fixture)
+    framed = "".join(
         json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n" for row in rows
     ).encode()
+    assert _records(framed) == json.loads(fixture, parse_float=Decimal, parse_int=Decimal), (
+        "fixture records must preserve exact decimal amounts when framed as JSONL"
+    )
+    return framed
 
 
 def _digest(payload: bytes) -> str:
@@ -132,16 +137,68 @@ def test_exact_small_decimal_is_serialized_as_json_number() -> None:
     assert b'"max":0.100001' in response
 
 
+@pytest.mark.parametrize(
+    ("location", "country", "currency"),
+    [("Canada", "CA", "CAD"), ("United States", "US", "USD"), ("Australia", "AU", "AUD")],
+)
+def test_provisional_country_qualified_dollar(location: str, country: str, currency: str) -> None:
+    source = _line(description_text=f"{location}: base pay $410–$465 per day", countries=[country])
+    (band,) = _records(predict_jsonl(source))[0]["salary_bands"]
+    assert (band["country"], band["currency"], band["period"]) == (country, currency, "daily")
+    assert (band["min"], band["max"]) == (Decimal("410"), Decimal("465"))
+
+
+def test_bare_dollar_with_no_unique_locale_still_abstains() -> None:
+    source = _line(description_text="Base pay $410 per day", countries=["CA", "US"])
+    result = _records(predict_jsonl(source))[0]
+    assert result["status"] == "review" and result["salary_bands"] == []
+
+
 def test_incorrect_evidence_stops_output(monkeypatch: pytest.MonkeyPatch) -> None:
     real_extract = salary_runner.extract
 
-    def mutate(row: dict[str, Any]) -> dict[str, Any]:
-        result = real_extract(row)
+    def mutate(row: dict[str, Any], vocabulary: salary_runner.Vocabulary) -> dict[str, Any]:
+        result = real_extract(row, vocabulary)
         result["salary_bands"][0]["evidence"] = "unrelated invented quote"
         return result
 
     monkeypatch.setattr(salary_runner, "extract", mutate)
     with pytest.raises(SalaryBatchError, match="^invalid_evidence$"):
+        predict_jsonl(_line())
+
+
+@pytest.mark.parametrize("period", ["daily", "weekly"])
+def test_provisional_vendor_period_and_null_labels_are_preserved(period: str) -> None:
+    source = _line(
+        description_text="Invented assignment details.",
+        countries=["CA"],
+        structured_salary={
+            "country": "CA",
+            "min": 400,
+            "max": 600,
+            "currency": "CAD",
+            "period": period,
+        },
+    )
+    band = _records(predict_jsonl(source))[0]["salary_bands"][0]
+    assert band["period"] == period
+    assert band["location_label"] is None and band["level_label"] is None
+    assert "location_tier" not in band and "level" not in band
+
+
+def test_legacy_output_label_is_not_accepted_as_current_shape(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real_extract = salary_runner.extract
+
+    def legacy_labels(row: dict[str, Any], vocabulary: salary_runner.Vocabulary) -> dict[str, Any]:
+        result = real_extract(row, vocabulary)
+        band = result["salary_bands"][0]
+        band["location_tier"] = "invented region"
+        return result
+
+    monkeypatch.setattr(salary_runner, "extract", legacy_labels)
+    with pytest.raises(SalaryBatchError, match="^unknown_field$"):
         predict_jsonl(_line())
 
 
