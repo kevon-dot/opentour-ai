@@ -51,15 +51,23 @@ def test_unclear_or_non_base_heading_cannot_emit_a_base_band(
 
 
 @pytest.mark.parametrize(
-    "description",
+    ("description", "country"),
     [
-        "United Kingdom: GBP 72,400–87,800 per year. "
-        "This figure is total cash compensation, inclusive of commission.",
-        "Total cash compensation:\nUnited Kingdom: GBP 70,800–84,400 per year",
+        (
+            "United Kingdom: GBP 72,400–87,800 per year. "
+            "This figure is total cash compensation, inclusive of commission.",
+            "GB",
+        ),
+        ("Total cash compensation:\nUnited Kingdom: GBP 70,800–84,400 per year", "GB"),
+        (
+            "Ireland: EUR 60k–65k per year. "
+            "This figure is total cash compensation, which includes performance bonuses.",
+            "IE",
+        ),
     ],
 )
-def test_total_cash_compensation_requires_review(description: str) -> None:
-    result = _snapshot(description, "GB")
+def test_total_cash_compensation_requires_review(description: str, country: str) -> None:
+    result = _snapshot(description, country)
     assert result["status"] == "review"
     assert result["reason_code"] in {"unsupported_pay_syntax", "ambiguous_scope"}
     assert result["salary_bands"] == []
@@ -71,6 +79,14 @@ def test_base_salary_with_separate_allowance_stays_eligible() -> None:
     assert result["status"] == "ok"
     (band,) = result["salary_bands"]
     assert (band["min"], band["max"], band["evidence"]) == (71400, 83400, base)
+
+
+def test_general_total_cash_question_does_not_qualify_base_salary() -> None:
+    base = "Ireland: base salary EUR 58k–63k per year"
+    result = _snapshot(f"{base}. What is total cash compensation?", "IE")
+    assert result["status"] == "ok"
+    (band,) = result["salary_bands"]
+    assert (band["min"], band["max"], band["evidence"]) == (58000, 63000, base)
 
 
 @pytest.mark.parametrize(

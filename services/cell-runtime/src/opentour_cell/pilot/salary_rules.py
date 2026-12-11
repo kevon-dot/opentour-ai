@@ -99,18 +99,21 @@ _NET_HEADING = re.compile(
     re.IGNORECASE,
 )
 _MINIMUM_PLUS = re.compile(r"minimum wage\s+(?:plus\b|\+)", re.IGNORECASE)
-_TOTAL_CASH = (
-    r"total\s+cash\s+compensation"
-    r"(?:,?\s+(?:inclusive\s+of|including|and\s+includes)\s+commissions?)?"
+_TOTAL_CASH = r"total\s+cash\s+compensation\b"
+_TOTAL_CASH_HEADING = re.compile(
+    rf"{_TOTAL_CASH}(?:,?\s+(?:inclusive\s+of|including|and\s+includes)\s+commissions?)?",
+    re.IGNORECASE,
 )
-_TOTAL_CASH_HEADING = re.compile(_TOTAL_CASH, re.IGNORECASE)
 _RETRO_NONBASE = re.compile(
     r"(?:(?:this|that|the (?:stated|above) (?:amount|pay))\s+is\s+(?:net(?:\s+(?:only|pay))?|ote)"
     r"|(?:(?:this|that)(?:\s+(?:amount|pay))?\s+)?includes\s+"
-    r"(?:(?:(?:annual|performance)\s+)?bonus|commission|equity)"
-    r"|(?:(?:this|that)(?:\s+(?:figure|range|amount|pay))?"
+    r"(?:(?:(?:annual|performance)\s+)?bonus|commission|equity))",
+    re.IGNORECASE,
+)
+_RETRO_TOTAL_CASH = re.compile(
+    r"(?:(?:this|that)(?:\s+(?:figure|range|amount|pay))?"
     r"|the\s+(?:(?:stated|above)\s+)?(?:figure|range|amount|pay)(?:\s+above)?)"
-    rf"\s+(?:is|represents|reflects)\s+{_TOTAL_CASH})",
+    rf"\s+(?:is|represents|reflects)\s+{_TOTAL_CASH}",
     re.IGNORECASE,
 )
 _CUE = r"(?:base\s+pay|base\s+salary|salary|salaire|pay)"
@@ -458,7 +461,8 @@ def _bands(row: dict[str, Any], vocabulary: Vocabulary) -> list[_Band]:
 
         if index + 1 < len(clauses):
             following_start, following_end = clauses[index + 1]
-            if _RETRO_NONBASE.fullmatch(description[following_start:following_end].strip()):
+            following = description[following_start:following_end].strip()
+            if _RETRO_NONBASE.fullmatch(following) or _RETRO_TOTAL_CASH.match(following):
                 raise _Review("unsupported_pay_syntax")
 
         tier, currency = _scope_and_currency(
