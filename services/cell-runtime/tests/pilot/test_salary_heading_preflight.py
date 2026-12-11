@@ -105,6 +105,11 @@ def test_retrospective_nonbase_statement_marks_previous_range_for_review(
             "This figure is total cash compensation, which includes performance bonuses.",
             "IE",
         ),
+        (
+            "Ireland: EUR 68k–82k per year. "
+            "This is total cash compensation, which includes performance bonuses.",
+            "IE",
+        ),
     ],
 )
 def test_total_cash_compensation_requires_review(description: str, country: str) -> None:
