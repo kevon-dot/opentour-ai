@@ -45,7 +45,7 @@ def test_failed_package_sync_withholds_success_digest(
         sync(fd)
 
     monkeypatch.setattr(kit, "build", lambda root, revision: package)
-    monkeypatch.setattr(kit.os, "fsync", fail_one_sync)
+    monkeypatch.setattr(os, "fsync", fail_one_sync)
     monkeypatch.setattr(sys, "argv", ["builder", "--revision", "0" * 40, str(output)])
     with pytest.raises(SystemExit) as failure:
         kit.main()
