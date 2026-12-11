@@ -99,10 +99,18 @@ _NET_HEADING = re.compile(
     re.IGNORECASE,
 )
 _MINIMUM_PLUS = re.compile(r"minimum wage\s+(?:plus\b|\+)", re.IGNORECASE)
+_TOTAL_CASH = (
+    r"total\s+cash\s+compensation"
+    r"(?:,?\s+(?:inclusive\s+of|including|and\s+includes)\s+commissions?)?"
+)
+_TOTAL_CASH_HEADING = re.compile(_TOTAL_CASH, re.IGNORECASE)
 _RETRO_NONBASE = re.compile(
     r"(?:(?:this|that|the (?:stated|above) (?:amount|pay))\s+is\s+(?:net(?:\s+(?:only|pay))?|ote)"
     r"|(?:(?:this|that)(?:\s+(?:amount|pay))?\s+)?includes\s+"
-    r"(?:(?:(?:annual|performance)\s+)?bonus|commission|equity))",
+    r"(?:(?:(?:annual|performance)\s+)?bonus|commission|equity)"
+    r"|(?:(?:this|that)(?:\s+(?:figure|range|amount|pay))?"
+    r"|the\s+(?:(?:stated|above)\s+)?(?:figure|range|amount|pay)(?:\s+above)?)"
+    rf"\s+(?:is|represents|reflects)\s+{_TOTAL_CASH})",
     re.IGNORECASE,
 )
 _CUE = r"(?:base\s+pay|base\s+salary|salary|salaire|pay)"
@@ -315,6 +323,7 @@ def _nonbase_heading(heading: str) -> bool:
         _ANCILLARY.fullmatch(heading)
         or _NET_HEADING.fullmatch(heading)
         or _MINIMUM_PLUS.match(heading)
+        or _TOTAL_CASH_HEADING.fullmatch(heading)
     )
 
 
@@ -362,6 +371,7 @@ def _bands(row: dict[str, Any], vocabulary: Vocabulary) -> list[_Band]:
                 _ANCILLARY.fullmatch(view)
                 or _NET_HEADING.fullmatch(view)
                 or (_MINIMUM_PLUS.match(view) and not eligible.search(view))
+                or _TOTAL_CASH_HEADING.fullmatch(view)
             )
         ):
             heading = header or view
@@ -404,6 +414,8 @@ def _bands(row: dict[str, Any], vocabulary: Vocabulary) -> list[_Band]:
                 evidence = description[heading_start:end].strip()
 
         if _MINIMUM_PLUS.match(attached_header) or _MINIMUM_PLUS.match(header or text):
+            raise _Review("unsupported_pay_syntax")
+        if _TOTAL_CASH_HEADING.fullmatch(attached_header) or _TOTAL_CASH_HEADING.fullmatch(header):
             raise _Review("unsupported_pay_syntax")
         if _ANCILLARY.fullmatch(attached_header):
             if pay_header or re.match(r"(?:gross\s+|base\s+(?:pay|salary))", text, re.IGNORECASE):

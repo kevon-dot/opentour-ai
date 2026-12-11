@@ -51,6 +51,29 @@ def test_unclear_or_non_base_heading_cannot_emit_a_base_band(
 
 
 @pytest.mark.parametrize(
+    "description",
+    [
+        "United Kingdom: GBP 72,400–87,800 per year. "
+        "This figure is total cash compensation, inclusive of commission.",
+        "Total cash compensation:\nUnited Kingdom: GBP 70,800–84,400 per year",
+    ],
+)
+def test_total_cash_compensation_requires_review(description: str) -> None:
+    result = _snapshot(description, "GB")
+    assert result["status"] == "review"
+    assert result["reason_code"] in {"unsupported_pay_syntax", "ambiguous_scope"}
+    assert result["salary_bands"] == []
+
+
+def test_base_salary_with_separate_allowance_stays_eligible() -> None:
+    base = "United Kingdom: base salary GBP 71,400–83,400 per year"
+    result = _snapshot(f"{base}. Equipment allowance: GBP 630 per year.", "GB")
+    assert result["status"] == "ok"
+    (band,) = result["salary_bands"]
+    assert (band["min"], band["max"], band["evidence"]) == (71400, 83400, base)
+
+
+@pytest.mark.parametrize(
     ("description", "country", "location", "level"),
     [
         ("Ontario:\nCAD 61 per hour", "CA", "Ontario", None),
