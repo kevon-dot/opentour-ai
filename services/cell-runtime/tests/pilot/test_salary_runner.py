@@ -144,8 +144,8 @@ def test_bare_dollar_with_no_unique_locale_still_abstains() -> None:
 def test_incorrect_evidence_stops_output(monkeypatch: pytest.MonkeyPatch) -> None:
     real_extract = salary_runner.extract
 
-    def mutate(row: dict[str, Any]) -> dict[str, Any]:
-        result = real_extract(row)
+    def mutate(row: dict[str, Any], vocabulary: salary_runner.Vocabulary) -> dict[str, Any]:
+        result = real_extract(row, vocabulary)
         result["salary_bands"][0]["evidence"] = "unrelated invented quote"
         return result
 
@@ -178,8 +178,8 @@ def test_legacy_output_label_is_not_accepted_as_current_shape(
 ) -> None:
     real_extract = salary_runner.extract
 
-    def legacy_labels(row: dict[str, Any]) -> dict[str, Any]:
-        result = real_extract(row)
+    def legacy_labels(row: dict[str, Any], vocabulary: salary_runner.Vocabulary) -> dict[str, Any]:
+        result = real_extract(row, vocabulary)
         band = result["salary_bands"][0]
         band["location_tier"] = "invented region"
         return result

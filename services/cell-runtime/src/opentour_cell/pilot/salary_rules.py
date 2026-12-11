@@ -9,6 +9,7 @@ from __future__ import annotations
 import re
 import unicodedata
 from collections.abc import Iterator
+from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any
 
@@ -33,6 +34,40 @@ _COUNTRIES = {
 _REGIONS = {"british columbia": ("CA", "British Columbia"), "ontario": ("CA", "Ontario")}
 SUPPORTED_COUNTRIES = frozenset(_COUNTRIES.values())
 SUPPORTED_CURRENCIES = frozenset({"AUD", "CAD", "CHF", "DKK", "EUR", "GBP", "NOK", "SEK", "USD"})
+# The alpha-2 column only, from the public-domain IANA tzdata iso3166.tab shipped
+# by Debian tzdata 2026c-0+deb13u1. The source references ISO/TC 46 N1127 (2024-02-29).
+# Source file SHA-256: 837c80785080c8433fd9d4ea87e78f161ac7a40389301c5153d4f90198baeb2a.
+ASSIGNED_COUNTRY_CODES = frozenset(
+    """
+    AD AE AF AG AI AL AM AO AQ AR AS AT AU AW AX AZ
+    BA BB BD BE BF BG BH BI BJ BL BM BN BO BQ BR BS
+    BT BV BW BY BZ CA CC CD CF CG CH CI CK CL CM CN
+    CO CR CU CV CW CX CY CZ DE DJ DK DM DO DZ EC EE
+    EG EH ER ES ET FI FJ FK FM FO FR GA GB GD GE GF
+    GG GH GI GL GM GN GP GQ GR GS GT GU GW GY HK HM
+    HN HR HT HU ID IE IL IM IN IO IQ IR IS IT JE JM
+    JO JP KE KG KH KI KM KN KP KR KW KY KZ LA LB LC
+    LI LK LR LS LT LU LV LY MA MC MD ME MF MG MH MK
+    ML MM MN MO MP MQ MR MS MT MU MV MW MX MY MZ NA
+    NC NE NF NG NI NL NO NP NR NU NZ OM PA PE PF PG
+    PH PK PL PM PN PR PS PT PW PY QA RE RO RS RU RW
+    SA SB SC SD SE SG SH SI SJ SK SL SM SN SO SR SS
+    ST SV SX SY SZ TC TD TF TG TH TJ TK TL TM TN TO
+    TR TT TV TW TZ UA UG UM US UY UZ VA VC VE VG VI
+    VN VU WF WS YE YT ZA ZM ZW
+    """.split()
+)
+
+
+@dataclass(frozen=True)
+class Vocabulary:
+    """The accepted export codes supplied by the local, approved contract."""
+
+    countries: frozenset[str]
+    currencies: frozenset[str]
+
+
+DEFAULT_VOCABULARY = Vocabulary(SUPPORTED_COUNTRIES, SUPPORTED_CURRENCIES)
 _DOLLAR_CURRENCIES = {"AU": "AUD", "CA": "CAD", "US": "USD"}
 MONEY_MIN = Decimal("0.000001")
 MONEY_MAX_EXCLUSIVE = Decimal("1e12")
@@ -78,20 +113,13 @@ _SUMMARY_HEADER = re.compile(
 )
 _NUM = r"[0-9]{1,15}(?:[ ,.][0-9]{1,15}){0,14}[km]?"
 _CURRENCY = r"[A-Z]{3}|[$€£¥¤]"
-_CURRENCY_MARKER = "|".join(sorted(SUPPORTED_CURRENCIES))
-_ELIGIBLE = re.compile(
-    rf"\b(?:base\s+pay|salary|salaire)\b"
-    rf"|(?:\b(?:{_CURRENCY_MARKER})|[$€£¥¤])\s*[0-9]"
-    rf"|[0-9][km]?\s*(?:\b(?:{_CURRENCY_MARKER})\b|[$€£¥¤])",
-    re.IGNORECASE,
-)
 _NO_STATED_PAY = re.compile(
     r"no (?:base )?(?:salary|pay)(?: (?:is )?(?:stated|listed|disclosed|provided))?"
     r"|(?:salary|pay)(?: is)? not (?:stated|listed|disclosed|provided)",
     re.IGNORECASE,
 )
 _PAY = re.compile(
-    rf"(?:(?P<leading_basis>gross|net)\s+)?(?:(?:remote\s+)?{_CUE}:?\s+)?"
+    rf"(?:(?P<leading_basis>gross|net)\s+)?(?:(?P<cue>(?:remote\s+)?{_CUE}):?\s+)?"
     r"(?:(?P<cue_basis>gross|net)\s+)?(?:(?P<side>up\s+to|from)\s+)?"
     rf"(?P<currency>{_CURRENCY})\s*(?P<lower>{_NUM})"
     rf"(?:\s*(?:-|to)\s*(?:(?P<other>{_CURRENCY})\s*)?(?P<upper>{_NUM}))?\s+"
@@ -110,6 +138,26 @@ _Tier = tuple[str | None, str | None, str | None]
 
 class _Review(ValueError):
     """A fixed reason for withholding all bands from an ambiguous listing."""
+
+
+def _eligible_pattern(vocabulary: Vocabulary) -> re.Pattern[str]:
+    default_markers = "|".join(sorted(vocabulary.currencies & SUPPORTED_CURRENCIES))
+    approved_markers = "|".join(
+        map(re.escape, sorted(vocabulary.currencies - SUPPORTED_CURRENCIES))
+    )
+    markers = []
+    if default_markers:
+        markers.append(rf"(?:{default_markers})")
+    if approved_markers:
+        markers.append(rf"(?-i:{approved_markers})")
+    symbols = r"[$€£¥¤]"
+    codes = rf"\b(?:{'|'.join(markers)})" if markers else None
+    prefix = f"(?:{codes}|{symbols})" if codes else symbols
+    suffix = rf"(?:{codes}\b|{symbols})" if codes else symbols
+    return re.compile(
+        rf"\b(?:base\s+pay|salary|salaire)\b|{prefix}\s*[0-9]|[0-9][km]?\s*{suffix}",
+        re.IGNORECASE,
+    )
 
 
 def _amount(token: str, *, french: bool) -> Decimal:
@@ -131,13 +179,15 @@ def _amount(token: str, *, french: bool) -> Decimal:
     return amount
 
 
-def _scope(header: str, countries: list[str]) -> _Tier:
+def _scope(header: str, countries: list[str], vocabulary: Vocabulary) -> _Tier:
     folded = header.casefold()
-    country = header if header in SUPPORTED_COUNTRIES else _COUNTRIES.get(folded)
+    country = header if header in vocabulary.countries else _COUNTRIES.get(folded)
     location = None
     if folded in _REGIONS:
         country, location = _REGIONS[folded]
     if country:
+        if country not in vocabulary.countries:
+            raise _Review("ambiguous_scope")
         if countries and country not in countries:
             raise _Review("conflicting_scope")
         return country, location, None
@@ -145,17 +195,24 @@ def _scope(header: str, countries: list[str]) -> _Tier:
     named = _NAMED_TIER.fullmatch(header)
     if named:
         return None, named[1], named[2]
-    if header or len(countries) != 1:
+    if header or len(countries) != 1 or countries[0] not in vocabulary.countries:
         raise _Review("ambiguous_scope")
     return countries[0], None, None
 
 
-def _currency(match: re.Match[str], country: str | None = None) -> str:
-    currency = match["currency"].upper()
-    other = match["other"].upper() if match["other"] else None
+def _currency(
+    match: re.Match[str], vocabulary: Vocabulary, *, country: str | None = None, anchored: bool
+) -> str:
+    raw_currency, raw_other = match.group("currency", "other")
+    currency = raw_currency.upper()
+    other = raw_other.upper() if raw_other else None
+    for token, code in ((raw_currency, currency), (raw_other, other)):
+        if code in vocabulary.currencies and code not in SUPPORTED_CURRENCIES:
+            if token != code or not anchored:
+                raise _Review("ambiguous_currency")
     if "$" in (currency, other):
         inferred = _DOLLAR_CURRENCIES.get(country or "")
-        if inferred is None:
+        if inferred is None or inferred not in vocabulary.currencies:
             raise _Review("ambiguous_currency")
         if currency == "$":
             currency = inferred
@@ -163,26 +220,41 @@ def _currency(match: re.Match[str], country: str | None = None) -> str:
             other = inferred
     if other and other != currency:
         raise _Review("mixed_currency")
-    if currency not in SUPPORTED_CURRENCIES:
+    if currency not in vocabulary.currencies:
         raise _Review("ambiguous_currency")
     return currency
 
 
 def _scope_and_currency(
-    match: re.Match[str], header: str, countries: list[str]
+    match: re.Match[str],
+    header: str,
+    countries: list[str],
+    vocabulary: Vocabulary,
+    *,
+    pay_header: bool,
 ) -> tuple[_Tier, str]:
-    if "$" not in match.group("currency", "other"):
+    tokens = match.group("currency", "other")
+    uses_dollar = "$" in tokens
+    unfamiliar = any(
+        token
+        and token.upper() in vocabulary.currencies
+        and token.upper() not in SUPPORTED_CURRENCIES
+        for token in tokens
+    )
+    named_pay = bool(match["cue"] or pay_header)
+    if not uses_dollar and (not unfamiliar or not header):
         # Explicit currency does not borrow from or depend on the location's default.
-        currency = _currency(match)
-        return _scope(header, countries), currency
+        currency = _currency(match, vocabulary, anchored=named_pay)
+        return _scope(header, countries, vocabulary), currency
 
     try:
-        tier = _scope(header, countries)
+        tier = _scope(header, countries, vocabulary)
     except _Review as error:
-        if str(error) == "ambiguous_scope":
+        if uses_dollar and str(error) == "ambiguous_scope":
             raise _Review("ambiguous_currency") from None
         raise
-    return tier, _currency(match, tier[0])
+    anchored = named_pay or (bool(header) and tier[0] is not None)
+    return tier, _currency(match, vocabulary, country=tier[0], anchored=anchored)
 
 
 def _is_net_only(match: re.Match[str], header: re.Match[str] | None) -> bool:
@@ -246,7 +318,7 @@ def _nonbase_heading(heading: str) -> bool:
     )
 
 
-def _bands(row: dict[str, Any]) -> list[_Band]:
+def _bands(row: dict[str, Any], vocabulary: Vocabulary) -> list[_Band]:
     bands: dict[_Tier, _Band] = {}
     countries = row.get("countries", [])
     if structured := row.get("structured_salary"):
@@ -267,6 +339,7 @@ def _bands(row: dict[str, Any]) -> list[_Band]:
     corroborated_net = False
     corroborated_base = False
     different_base = False
+    eligible = _eligible_pattern(vocabulary)
     description = row["description_text"]
     clauses = [
         (start, end) for start, end in _clause_spans(description) if description[start:end].strip()
@@ -288,7 +361,7 @@ def _bands(row: dict[str, Any]) -> list[_Band]:
             and (
                 _ANCILLARY.fullmatch(view)
                 or _NET_HEADING.fullmatch(view)
-                or (_MINIMUM_PLUS.match(view) and not _ELIGIBLE.search(view))
+                or (_MINIMUM_PLUS.match(view) and not eligible.search(view))
             )
         ):
             heading = header or view
@@ -316,7 +389,7 @@ def _bands(row: dict[str, Any]) -> list[_Band]:
             heading_interrupted = pending_heading is not None
             continue
         match = _PAY.fullmatch(text)
-        if match is None and not pay_header and not _ELIGIBLE.search(text):
+        if match is None and not pay_header and not eligible.search(text):
             heading_interrupted = pending_heading is not None
             continue
         attached_header = ""
@@ -351,7 +424,9 @@ def _bands(row: dict[str, Any]) -> list[_Band]:
         if match and (_is_net_only(match, pay_header) or net_header):
             if structured:
                 try:
-                    net_tier, net_currency = _scope_and_currency(match, header, countries)
+                    net_tier, net_currency = _scope_and_currency(
+                        match, header, countries, vocabulary, pay_header=bool(pay_header)
+                    )
                     net_band = _text_band(match, net_tier, net_currency, evidence)
                 except _Review:
                     pass
@@ -374,7 +449,9 @@ def _bands(row: dict[str, Any]) -> list[_Band]:
             if _RETRO_NONBASE.fullmatch(description[following_start:following_end].strip()):
                 raise _Review("unsupported_pay_syntax")
 
-        tier, currency = _scope_and_currency(match, header, countries)
+        tier, currency = _scope_and_currency(
+            match, header, countries, vocabulary, pay_header=bool(pay_header)
+        )
         if header:
             # Non-pay prose and generic salary labels never resolve a table header.
             unresolved_table = False
@@ -408,11 +485,11 @@ def _bands(row: dict[str, Any]) -> list[_Band]:
     return [bands[key] for key in ordered_keys]
 
 
-def extract(row: dict[str, Any]) -> dict[str, Any]:
+def extract(row: dict[str, Any], vocabulary: Vocabulary = DEFAULT_VOCABULARY) -> dict[str, Any]:
     """Return one versioned prediction for a structurally validated snapshot."""
     reason: str | None
     try:
-        bands = _bands(row)
+        bands = _bands(row, vocabulary)
     except _Review as error:
         status, reason, bands = "review", str(error), []
     else:

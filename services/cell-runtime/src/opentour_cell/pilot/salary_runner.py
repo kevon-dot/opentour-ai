@@ -3,6 +3,7 @@
 The caller provides the SHA-256 of the approved input and an owner-only run
 directory. This command does not transfer files, score against JOA data, or
 establish the host's offline and custody controls.
+An optional approved vocabulary file has its own independently agreed SHA-256.
 """
 
 from __future__ import annotations
@@ -24,12 +25,13 @@ from pathlib import Path
 from typing import Any, NoReturn
 
 from opentour_cell.pilot.salary_rules import (
+    ASSIGNED_COUNTRY_CODES,
+    DEFAULT_VOCABULARY,
     MONEY_MAX_DECIMAL_PLACES,
     MONEY_MAX_EXCLUSIVE,
     MONEY_MIN,
-    SUPPORTED_COUNTRIES,
-    SUPPORTED_CURRENCIES,
     SUPPORTED_PERIODS,
+    Vocabulary,
     extract,
 )
 
@@ -37,8 +39,11 @@ Json = dict[str, Any]
 MAX_ROWS = 100
 MAX_LINE_BYTES = 128 * 1024
 MAX_BATCH_BYTES = 16 * 1024 * 1024
+MAX_VOCABULARY_BYTES = 4096
+VOCABULARY_VERSION = "opentour.salary.vocabulary.v1"
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 _DIGEST = re.compile(r"[a-f0-9]{64}")
+_CURRENCY_CODE = re.compile(r"[A-Z]{3}")
 _MONEY = re.compile(r"(?:0|[1-9][0-9]{0,11})(?:\.[0-9]{1,6})?")
 _BAD_TEXT = re.compile(r"[\x00\ud800-\udfff]")
 _INPUT_REQUIRED = {"listing_id", "input_version", "description_text"}
@@ -70,6 +75,7 @@ class SalaryReceipt:
     rows: int
     input_sha256: str
     output_sha256: str
+    vocabulary_sha256: str | None = None
 
 
 def _unique_keys(pairs: list[tuple[str, Any]]) -> Json:
@@ -132,13 +138,48 @@ def _fields(record: object, required: set[str], optional: set[str]) -> Json:
     return record
 
 
-def _band(record: Json, *, allow_country_null: bool = False) -> None:
+def read_vocabulary(payload: bytes) -> Vocabulary:
+    """Read exact code lists from a reviewed private export-vocabulary file."""
+    if len(payload) > MAX_VOCABULARY_BYTES:
+        raise SalaryBatchError("invalid_vocabulary")
+    try:
+        data = json.loads(
+            payload.decode("utf-8"), object_pairs_hook=_unique_keys, parse_constant=_reject_constant
+        )
+        shape = _fields(data, {"schema_version", "countries", "currencies"}, set())
+    except (ValueError, RecursionError):
+        raise SalaryBatchError("invalid_vocabulary") from None
+    countries, currencies = shape["countries"], shape["currencies"]
+    if (
+        shape["schema_version"] != VOCABULARY_VERSION
+        or not isinstance(countries, list)
+        or not countries
+        or any(
+            not isinstance(code, str) or code not in ASSIGNED_COUNTRY_CODES for code in countries
+        )
+        or len(set(countries)) != len(countries)
+        or not isinstance(currencies, list)
+        or not currencies
+        or any(
+            not isinstance(code, str)
+            or not _CURRENCY_CODE.fullmatch(code)
+            or code in {"XTS", "XXX"}
+            for code in currencies
+        )
+        or len(set(currencies)) != len(currencies)
+    ):
+        raise SalaryBatchError("invalid_vocabulary")
+    # Currency assignment and salary eligibility are checked during vocabulary approval.
+    return Vocabulary(frozenset(countries), frozenset(currencies))
+
+
+def _band(record: Json, vocabulary: Vocabulary, *, allow_country_null: bool = False) -> None:
     country = record["country"]
     if (country is not None or not allow_country_null) and (
-        not isinstance(country, str) or country not in SUPPORTED_COUNTRIES
+        not isinstance(country, str) or country not in vocabulary.countries
     ):
         raise SalaryBatchError("invalid_band")
-    for field, allowed in (("currency", SUPPORTED_CURRENCIES), ("period", SUPPORTED_PERIODS)):
+    for field, allowed in (("currency", vocabulary.currencies), ("period", SUPPORTED_PERIODS)):
         if not isinstance(record[field], str) or record[field] not in allowed:
             raise SalaryBatchError("invalid_band")
     lower, upper = record["min"], record["max"]
@@ -153,7 +194,7 @@ def _band(record: Json, *, allow_country_null: bool = False) -> None:
         raise SalaryBatchError("invalid_band")
 
 
-def _read_row(raw: bytes) -> Json:
+def _read_row(raw: bytes, vocabulary: Vocabulary) -> Json:
     if not raw.strip():
         raise SalaryBatchError("blank_row")
     if len(raw) > MAX_LINE_BYTES:
@@ -181,16 +222,16 @@ def _read_row(raw: bytes) -> Json:
         countries = row["countries"]
         if (
             not isinstance(countries, list)
-            or any(not isinstance(c, str) or c not in SUPPORTED_COUNTRIES for c in countries)
+            or any(not isinstance(c, str) or c not in vocabulary.countries for c in countries)
             or len(countries) != len(set(countries))
         ):
             raise SalaryBatchError("invalid_country_list")
     if "structured_salary" in row:
-        _band(_fields(row["structured_salary"], _BAND, set()))
+        _band(_fields(row["structured_salary"], _BAND, set()), vocabulary)
     return row
 
 
-def _rows(payload: bytes) -> list[Json]:
+def _rows(payload: bytes, vocabulary: Vocabulary) -> list[Json]:
     if len(payload) > MAX_BATCH_BYTES:
         raise SalaryBatchError("batch_too_large")
     if not payload.endswith(b"\n") or payload.startswith(b"\xef\xbb\xbf") or b"\r" in payload:
@@ -201,7 +242,7 @@ def _rows(payload: bytes) -> list[Json]:
     seen = set()
     for line_number, raw in enumerate(payload[:-1].split(b"\n"), start=1):
         try:
-            row = _read_row(raw)
+            row = _read_row(raw, vocabulary)
             if row["listing_id"] in seen:
                 raise SalaryBatchError("duplicate_listing")
             seen.add(row["listing_id"])
@@ -211,7 +252,7 @@ def _rows(payload: bytes) -> list[Json]:
     return rows
 
 
-def _check_prediction(prediction: Json, source: Json) -> None:
+def _check_prediction(prediction: Json, source: Json, vocabulary: Vocabulary) -> None:
     _fields(
         prediction,
         {"schema_version", "listing_id", "input_version", "status", "reason_code", "salary_bands"},
@@ -242,7 +283,11 @@ def _check_prediction(prediction: Json, source: Json) -> None:
         for field in _BAND_LABELS:
             if band[field] is not None and not _text(band[field], nonempty=True):
                 raise SalaryBatchError("invalid_band")
-        _band(band, allow_country_null=any(band[field] is not None for field in _BAND_LABELS))
+        _band(
+            band,
+            vocabulary,
+            allow_country_null=any(band[field] is not None for field in _BAND_LABELS),
+        )
         origin, evidence = band["source"], band["evidence"]
         if origin == "parsed_description":
             supported = (
@@ -270,13 +315,13 @@ def _check_prediction(prediction: Json, source: Json) -> None:
         seen.add(tier)
 
 
-def predict_jsonl(payload: bytes) -> bytes:
+def predict_jsonl(payload: bytes, vocabulary: Vocabulary = DEFAULT_VOCABULARY) -> bytes:
     """Validate the whole input and return one canonical, exact-decimal row per listing."""
-    rows = _rows(payload)
+    rows = _rows(payload, vocabulary)
     output = []
     for row in sorted(rows, key=lambda item: (item["listing_id"], item["input_version"])):
-        prediction = extract(row)
-        _check_prediction(prediction, row)
+        prediction = extract(row, vocabulary)
+        _check_prediction(prediction, row, vocabulary)
         line = (_canonical(prediction) + "\n").encode("utf-8")
         if len(line) > MAX_LINE_BYTES + 1:
             raise SalaryBatchError("prediction_too_large")
@@ -322,7 +367,7 @@ def _snapshot_version(found: os.stat_result) -> tuple[int, int, int, int, int, i
     )
 
 
-def _read_file(directory: int, leaf: str) -> bytes:
+def _read_file(directory: int, leaf: str, limit: int = MAX_BATCH_BYTES) -> bytes:
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
     fd = os.open(leaf, flags, dir_fd=directory)
     with os.fdopen(fd, "rb") as source:
@@ -332,10 +377,10 @@ def _read_file(directory: int, leaf: str) -> bytes:
             or found.st_uid != os.geteuid()
             or found.st_nlink != 1
             or found.st_mode & 0o077
-            or found.st_size > MAX_BATCH_BYTES
+            or found.st_size > limit
         ):
             raise SalaryBatchError("private_file_required")
-        payload = source.read(MAX_BATCH_BYTES + 1)
+        payload = source.read(limit + 1)
         if len(payload) != found.st_size or _snapshot_version(
             os.fstat(source.fileno())
         ) != _snapshot_version(found):
@@ -374,7 +419,15 @@ def _publish(directory: int, leaf: str, payload: bytes) -> None:
         raise
 
 
-def run_batch(root: Path, input_name: str, output_name: str, input_sha256: str) -> SalaryReceipt:
+def run_batch(
+    root: Path,
+    input_name: str,
+    output_name: str,
+    input_sha256: str,
+    *,
+    vocabulary_name: str | None = None,
+    vocabulary_sha256: str | None = None,
+) -> SalaryReceipt:
     """Read, validate and atomically publish one batch within an approved local root."""
     _leaf(input_name)
     _leaf(output_name)
@@ -382,13 +435,29 @@ def run_batch(root: Path, input_name: str, output_name: str, input_sha256: str) 
         raise SalaryBatchError("input_output_collision")
     if not _DIGEST.fullmatch(input_sha256):
         raise SalaryBatchError("invalid_input_digest")
+    if (vocabulary_name is None) != (vocabulary_sha256 is None):
+        raise SalaryBatchError("incomplete_vocabulary_binding")
+    if vocabulary_name is not None and vocabulary_sha256 is not None:
+        _leaf(vocabulary_name)
+        if vocabulary_name in {input_name, output_name}:
+            raise SalaryBatchError("vocabulary_filename_collision")
+        if not _DIGEST.fullmatch(vocabulary_sha256):
+            raise SalaryBatchError("invalid_vocabulary_digest")
+    vocabulary = DEFAULT_VOCABULARY
     try:
         with _directory(root) as directory:
+            if vocabulary_name is not None and vocabulary_sha256 is not None:
+                raw_vocabulary = _read_file(directory, vocabulary_name, MAX_VOCABULARY_BYTES)
+                if not hmac.compare_digest(
+                    hashlib.sha256(raw_vocabulary).hexdigest(), vocabulary_sha256
+                ):
+                    raise SalaryBatchError("vocabulary_digest_mismatch")
+                vocabulary = read_vocabulary(raw_vocabulary)
             source = _read_file(directory, input_name)
             observed_digest = hashlib.sha256(source).hexdigest()
             if not hmac.compare_digest(observed_digest, input_sha256):
                 raise SalaryBatchError("input_digest_mismatch")
-            predictions = predict_jsonl(source)
+            predictions = predict_jsonl(source, vocabulary)
             _publish(directory, output_name, predictions)
     except OSError:
         raise SalaryBatchError("local_io_failed") from None
@@ -396,6 +465,7 @@ def run_batch(root: Path, input_name: str, output_name: str, input_sha256: str) 
         rows=predictions.count(b"\n"),
         input_sha256=observed_digest,
         output_sha256=hashlib.sha256(predictions).hexdigest(),
+        vocabulary_sha256=vocabulary_sha256,
     )
 
 
@@ -410,9 +480,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--input", required=True, help="Input JSONL leaf name")
     parser.add_argument("--output", required=True, help="New output JSONL leaf name")
     parser.add_argument("--input-sha256", required=True, help="Expected raw input SHA-256")
+    parser.add_argument("--vocabulary", help="Approved vocabulary JSON leaf name")
+    parser.add_argument("--vocabulary-sha256", help="Independently confirmed vocabulary SHA-256")
     args = parser.parse_args(argv)
     try:
-        result = run_batch(args.root, args.input, args.output, args.input_sha256)
+        result = run_batch(
+            args.root,
+            args.input,
+            args.output,
+            args.input_sha256,
+            vocabulary_name=args.vocabulary,
+            vocabulary_sha256=args.vocabulary_sha256,
+        )
     except SalaryBatchError as error:
         detail = f" row={error.row}" if error.row is not None else ""
         print(f"{error.code}{detail}", file=sys.stderr)
