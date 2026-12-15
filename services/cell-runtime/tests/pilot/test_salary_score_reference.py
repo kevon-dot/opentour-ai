@@ -103,7 +103,7 @@ def _read_predictions(payload: bytes, labels: tuple[_Label, ...]) -> _Prediction
             listing_id = row["listing_id"]
             if not isinstance(listing_id, str) or listing_id not in identities:
                 raise ValueError("unjoined snapshot")
-        except (KeyError, TypeError, ValueError, InvalidOperation):
+        except (KeyError, TypeError, ValueError, InvalidOperation, RecursionError):
             unjoined.append(number)
             continue
         if listing_id in seen:
@@ -342,6 +342,29 @@ def test_scoring_drops_invalid_predictions_without_reclassifying_snapshots() -> 
     assert result.baseline.recall == 0
     assert result.candidate.exact_matches == 1
     assert result.dropped == 0
+
+
+def test_deeply_nested_prediction_counts_as_missing_and_preserves_later_rows() -> None:
+    gold = (
+        _Label("before", _version(1), (_hourly(),)),
+        _Label("deep", _version(2), (_hourly(),)),
+        _Label("after", _version(3), (_hourly(),)),
+    )
+    before = _jsonl(_prediction("before", 1, _wire_band()))
+    after = _jsonl(_prediction("after", 3, _wire_band()))
+    # Build the array as bytes to reach the decoder's depth limit without recursive encoding.
+    nested = b"[" * 20_000 + b"]" * 20_000
+    deep = _jsonl(_prediction("deep", 2)).replace(b"[]", nested)
+    baseline = before + _jsonl(_prediction("deep", 2, _wire_band())) + after
+
+    result = _compare(gold, before + deep + after, baseline)
+
+    assert result.candidate.predictions.unjoined_line_numbers == (2,)
+    assert result.candidate.predictions.rejected_snapshots == {"deep": "missing"}
+    assert set(result.candidate.predictions.by_id) == {"before", "after"}
+    assert result.headline_count == 3
+    assert result.candidate.counts == (2, 0, 1)
+    assert result.baseline.counts == (3, 0, 0)
 
 
 def test_empty_denominators_and_paired_draws_have_explicit_results() -> None:
