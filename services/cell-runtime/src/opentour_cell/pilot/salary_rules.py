@@ -128,6 +128,11 @@ _RETRO_REFERENCED_NONBASE = re.compile(
 )
 _CUE = r"(?:base\s+pay|base\s+salary|salary|salaire|pay)"
 _PAY_HEADER = re.compile(rf"(?:(?P<basis>gross|net)\s+)?{_CUE}", re.IGNORECASE)
+_ORGANIZATIONAL_CODE_HEADING = re.compile(
+    r"(?:department|team|cost[- ]cent(?:er|re))\s+(?:codes?|abbreviations?)"
+    r"(?:\s+only)?(?:\s*\(not\s+(?:countries|country\s+codes?)\))?\s*:",
+    re.IGNORECASE,
+)
 _SUMMARY_HEADER = re.compile(
     r"overall(?:\s+(?:salary|pay|summary))?(?:\s+range)?|salary\s+summary|untiered\s+summary",
     re.IGNORECASE,
@@ -512,12 +517,14 @@ def _bands(row: dict[str, Any], vocabulary: Vocabulary) -> list[_Band]:
             continue
 
         attached_pay_header = _PAY_HEADER.fullmatch(attached_header)
+        scope_index = index
         if (
             not header
             and attached_header
             and not (attached_pay_header or _NET_HEADING.fullmatch(attached_header))
         ):
             header = attached_header
+            scope_index = index - 1
         pay_header = pay_header or attached_pay_header
         net_header = bool(_NET_HEADING.fullmatch(header) or _NET_HEADING.fullmatch(attached_header))
         if _NET_HEADING.fullmatch(header):
@@ -551,6 +558,12 @@ def _bands(row: dict[str, Any], vocabulary: Vocabulary) -> list[_Band]:
         tier, currency = _scope_and_currency(
             match, header, countries, vocabulary, pay_header=bool(pay_header)
         )
+        # Only the clause directly introducing this code can qualify it. A later
+        # country heading or unrelated clause ends the organizational context.
+        if not countries and header in vocabulary.countries and scope_index > 0:
+            prior_start, prior_end = clauses[scope_index - 1]
+            if _ORGANIZATIONAL_CODE_HEADING.fullmatch(description[prior_start:prior_end].strip()):
+                raise _Review("ambiguous_scope")
         if header:
             # Non-pay prose and generic salary labels never resolve a table header.
             unresolved_table = False

@@ -47,6 +47,68 @@ def _private(root: Path, name: str, payload: bytes) -> str:
     return hashlib.sha256(payload).hexdigest()
 
 
+def _heading_prediction(description: str, *countries: str, **extra: Any) -> dict[str, Any]:
+    vocabulary = read_vocabulary(
+        _jsonl({**_INVENTED_VOCABULARY, "countries": ["IT", "HR", "QA", "US"]})
+    )
+    source = _jsonl(_row("invented-heading", description, list(countries), **extra))
+    prediction: dict[str, Any] = json.loads(predict_jsonl(source, vocabulary))
+    return prediction
+
+
+@pytest.mark.parametrize(
+    "description",
+    [
+        "Department codes (not countries):\nIT: Base pay USD 535 per day",
+        "Team codes:\nQA:\nBase salary: USD 87k per year",
+        "COST-CENTER CODE:\r\nHR:\r\nUSD 420 per day",
+        "Cost centre codes:\nIT: USD 83k per year",
+        "United States: USD 97k per year. Department abbreviations:\nHR: USD 90k per year",
+    ],
+)
+def test_organizational_code_does_not_supply_a_country(description: str) -> None:
+    result = _heading_prediction(
+        description,
+        structured_salary={
+            "country": "US",
+            "currency": "USD",
+            "period": "annual",
+            "min": 89000,
+            "max": None,
+        },
+    )
+    assert (result["status"], result["reason_code"]) == ("review", "ambiguous_scope")
+    assert result["salary_bands"] == []
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        "",
+        "Country codes (not departments):\n",
+        "Department codes:\nCountry codes:\n",
+        "Team codes:\nSee the separate directory.\n",
+        "The team codes are listed elsewhere.\n",
+    ],
+)
+@pytest.mark.parametrize("separator", [" ", "\n"])
+def test_country_code_stays_local_to_its_section(prefix: str, separator: str) -> None:
+    evidence = f"IT:{separator}Base pay USD 535 per day"
+    result = _heading_prediction(prefix + evidence)
+    assert result["status"] == "ok"
+    (band,) = result["salary_bands"]
+    assert (band["country"], band["min"], band["evidence"]) == ("IT", 535, evidence)
+
+
+def test_organizational_heading_preserves_country_metadata_checks() -> None:
+    description = "Department codes:\nIT: USD 535 per day"
+    matched = _heading_prediction(description, "IT")
+    assert matched["salary_bands"][0]["country"] == "IT"
+    conflict = _heading_prediction(description, "US")
+    assert conflict["reason_code"] == "conflicting_scope"
+    assert conflict["salary_bands"] == []
+
+
 def test_explicit_admitted_codes_preserve_scope_and_currency() -> None:
     vocabulary = read_vocabulary(_jsonl(_INVENTED_VOCABULARY))
     source = _jsonl(
