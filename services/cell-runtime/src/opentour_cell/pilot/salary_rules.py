@@ -562,7 +562,8 @@ def _bands(row: dict[str, Any], vocabulary: Vocabulary) -> list[_Band]:
         # country heading or unrelated clause ends the organizational context.
         if not countries and header in vocabulary.countries and scope_index > 0:
             prior_start, prior_end = clauses[scope_index - 1]
-            if _ORGANIZATIONAL_CODE_HEADING.fullmatch(description[prior_start:prior_end].strip()):
+            prior = unicodedata.normalize("NFC", description[prior_start:prior_end].strip())
+            if _ORGANIZATIONAL_CODE_HEADING.fullmatch(prior.translate(_TRANSLATE)):
                 raise _Review("ambiguous_scope")
         if header:
             # Non-pay prose and generic salary labels never resolve a table header.

@@ -62,6 +62,8 @@ def _heading_prediction(description: str, *countries: str, **extra: Any) -> dict
         "Department codes (not countries):\nIT: Base pay USD 535 per day",
         "Team codes:\nQA:\nBase salary: USD 87k per year",
         "COST-CENTER CODE:\r\nHR:\r\nUSD 420 per day",
+        "Cost–center codes:\nIT: USD 515 per day",
+        "Cost—centre codes:\nHR:\nUSD 515 per day",
         "Cost centre codes:\nIT: USD 83k per year",
         "United States: USD 97k per year. Department abbreviations:\nHR: USD 90k per year",
     ],
