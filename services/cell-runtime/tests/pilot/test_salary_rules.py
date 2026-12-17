@@ -136,7 +136,7 @@ def test_single_valid_country_in_metadata_can_scope_unlabeled_pay():
     assert result["salary_bands"] == [_band("NO", "52000", "56500", "NOK", "monthly", source)]
 
 
-def test_keeps_structured_authority_and_adds_a_distinct_text_geo_band():
+def test_text_supersedes_structured_pay_for_the_whole_listing():
     structured = {
         "country": "DE",
         "min": Decimal("81860"),
@@ -144,9 +144,10 @@ def test_keeps_structured_authority_and_adds_a_distinct_text_geo_band():
         "currency": "EUR",
         "period": "annual",
     }
+    germany = "Germany: base salary EUR 83k–92k annually"
     france = "France: salaire EUR 4 325,49–5 388,51 par mois"
     row = _snapshot(
-        f"Germany: base salary EUR 83k–92k annually\n{france}",
+        f"{germany}\n{france}",
         countries=["DE", "FR"],
         structured_salary=structured,
     )
@@ -154,13 +155,7 @@ def test_keeps_structured_authority_and_adds_a_distinct_text_geo_band():
 
     assert result["status"] == "ok"
     assert result["salary_bands"] == [
-        {
-            **structured,
-            "source": "structured_salary",
-            "evidence": "/structured_salary",
-            "location_label": None,
-            "level_label": None,
-        },
+        _band("DE", "83000", "92000", "EUR", "annual", germany),
         _band("FR", "4325.49", "5388.51", "EUR", "monthly", france),
     ]
 

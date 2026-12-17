@@ -1,4 +1,4 @@
-"""Run the provisional JOA salary rules on one local JSONL snapshot batch.
+"""Run the offline salary rules on one local JSONL snapshot batch.
 
 The caller provides the SHA-256 of the approved input and an owner-only run
 directory. This command does not transfer files, score against JOA data, or
@@ -20,19 +20,19 @@ import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, NoReturn
 
 from opentour_cell.pilot.salary_rules import (
     ASSIGNED_COUNTRY_CODES,
     DEFAULT_VOCABULARY,
-    MONEY_MAX_DECIMAL_PLACES,
     MONEY_MAX_EXCLUSIVE,
     MONEY_MIN,
     SUPPORTED_PERIODS,
     Vocabulary,
     extract,
+    normalized_structured_bands,
 )
 
 Json = dict[str, Any]
@@ -40,14 +40,16 @@ MAX_ROWS = 100
 MAX_LINE_BYTES = 128 * 1024
 MAX_BATCH_BYTES = 16 * 1024 * 1024
 MAX_VOCABULARY_BYTES = 4096
+MAX_NUMBER_BYTES = 128
+MAX_NUMBER_EXPONENT = 4096
 VOCABULARY_VERSION = "opentour.salary.vocabulary.v1"
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 _DIGEST = re.compile(r"[a-f0-9]{64}")
+_SNAPSHOT_DIGEST = re.compile(r"[A-Fa-f0-9]{64}")
 _CURRENCY_CODE = re.compile(r"[A-Z]{3}")
-_MONEY = re.compile(r"(?:0|[1-9][0-9]{0,11})(?:\.[0-9]{1,6})?")
 _BAD_TEXT = re.compile(r"[\x00\ud800-\udfff]")
-_INPUT_REQUIRED = {"listing_id", "input_version", "description_text"}
-_INPUT_OPTIONAL = {"title", "location_text", "countries", "structured_salary"}
+_INPUT_REQUIRED = {"listing_id", "input_version", "title", "description_text"}
+_INPUT_OPTIONAL = {"location_text", "countries", "structured_salary"}
 _BAND = {"country", "min", "max", "currency", "period"}
 _BAND_LABELS = {"location_label", "level_label"}
 _REVIEW_REASONS = {
@@ -58,6 +60,8 @@ _REVIEW_REASONS = {
     "conflicting_scope",
     "mixed_currency",
     "unsupported_pay_syntax",
+    "unsupported_structured_period",
+    "unsupported_structured_salary",
 }
 
 
@@ -89,17 +93,25 @@ def _reject_constant(_: str) -> NoReturn:
     raise SalaryBatchError("invalid_json_number")
 
 
-def _parse_money(token: str) -> Decimal:
-    if not _MONEY.fullmatch(token):
+def _parse_number(token: str) -> Decimal:
+    # Raw vendor metadata can contain signed values and exponent notation. Salary
+    # bounds are checked after interpretation, before a value can be emitted.
+    if len(token) > MAX_NUMBER_BYTES:
         raise SalaryBatchError("invalid_json_number")
-    return Decimal(token)
+    try:
+        amount = Decimal(token)
+    except InvalidOperation:
+        raise SalaryBatchError("invalid_json_number") from None
+    if abs(int(amount.as_tuple().exponent)) > MAX_NUMBER_EXPONENT:
+        raise SalaryBatchError("invalid_json_number")
+    return amount
 
 
 def _money_token(amount: Decimal) -> str:
     if not amount.is_finite() or not MONEY_MIN <= amount < MONEY_MAX_EXCLUSIVE:
         raise SalaryBatchError("invalid_band")
     # Check the exponent before formatting to bound allocation.
-    if int(amount.as_tuple().exponent) < -MONEY_MAX_DECIMAL_PLACES:
+    if int(amount.as_tuple().exponent) < -MAX_NUMBER_EXPONENT:
         raise SalaryBatchError("invalid_band")
     token = format(amount, "f")
     return token.rstrip("0").rstrip(".") if "." in token else token
@@ -203,8 +215,8 @@ def _read_row(raw: bytes, vocabulary: Vocabulary) -> Json:
         value = json.loads(
             raw.decode("utf-8"),
             object_pairs_hook=_unique_keys,
-            parse_int=_parse_money,
-            parse_float=_parse_money,
+            parse_int=_parse_number,
+            parse_float=_parse_number,
             parse_constant=_reject_constant,
         )
     except UnicodeDecodeError:
@@ -212,37 +224,40 @@ def _read_row(raw: bytes, vocabulary: Vocabulary) -> Json:
     except (json.JSONDecodeError, RecursionError):
         raise SalaryBatchError("invalid_json") from None
     row = _fields(value, _INPUT_REQUIRED, _INPUT_OPTIONAL)
-    for key in ("listing_id", "input_version"):
-        if not isinstance(row[key], str) or not _ID.fullmatch(row[key]):
-            raise SalaryBatchError("invalid_identity")
-    for key in ("description_text", "title", "location_text"):
-        if key in row and not _text(row[key]):
+    if (
+        not _text(row["listing_id"], nonempty=True)
+        or not isinstance(row["input_version"], str)
+        or not _SNAPSHOT_DIGEST.fullmatch(row["input_version"])
+    ):
+        raise SalaryBatchError("invalid_identity")
+    for key in ("description_text", "title"):
+        if not _text(row[key]):
             raise SalaryBatchError("invalid_text")
+    if row.get("location_text") is not None and not _text(row["location_text"]):
+        raise SalaryBatchError("invalid_text")
     if "countries" in row:
         countries = row["countries"]
-        if (
-            not isinstance(countries, list)
-            or any(not isinstance(c, str) or c not in vocabulary.countries for c in countries)
-            or len(countries) != len(set(countries))
+        if not isinstance(countries, list) or any(
+            not isinstance(c, str) or c not in vocabulary.countries for c in countries
         ):
             raise SalaryBatchError("invalid_country_list")
-    if "structured_salary" in row:
-        _band(_fields(row["structured_salary"], _BAND, set()), vocabulary)
+    if row.get("structured_salary") is not None and not isinstance(row["structured_salary"], dict):
+        raise SalaryBatchError("invalid_structured_salary")
     return row
 
 
 def _rows(payload: bytes, vocabulary: Vocabulary) -> list[Json]:
     if len(payload) > MAX_BATCH_BYTES:
         raise SalaryBatchError("batch_too_large")
-    if not payload.endswith(b"\n") or payload.startswith(b"\xef\xbb\xbf") or b"\r" in payload:
+    if not payload or payload.startswith(b"\xef\xbb\xbf"):
         raise SalaryBatchError("invalid_framing")
-    if payload.count(b"\n") > MAX_ROWS:
+    if payload.count(b"\n") + (not payload.endswith(b"\n")) > MAX_ROWS:
         raise SalaryBatchError("too_many_rows")
     rows = []
     seen = set()
-    for line_number, raw in enumerate(payload[:-1].split(b"\n"), start=1):
+    for line_number, raw in enumerate(payload.removesuffix(b"\n").split(b"\n"), start=1):
         try:
-            row = _read_row(raw, vocabulary)
+            row = _read_row(raw.removesuffix(b"\r"), vocabulary)
             if row["listing_id"] in seen:
                 raise SalaryBatchError("duplicate_listing")
             seen.add(row["listing_id"])
@@ -278,6 +293,7 @@ def _check_prediction(prediction: Json, source: Json, vocabulary: Vocabulary) ->
     if not valid_status:
         raise SalaryBatchError("invalid_prediction_status")
     seen = set()
+    structured: list[dict[str, Any]] | None = None
     for value in bands:
         band = _fields(value, _BAND | _BAND_LABELS | {"source", "evidence"}, set())
         for field in _BAND_LABELS:
@@ -296,13 +312,15 @@ def _check_prediction(prediction: Json, source: Json, vocabulary: Vocabulary) ->
                 and evidence == evidence.strip()
                 and evidence in source["description_text"]
             )
+        elif origin == "structured":
+            if structured is None:
+                try:
+                    structured = normalized_structured_bands(source, vocabulary)
+                except ValueError:
+                    raise SalaryBatchError("invalid_evidence") from None
+            supported = band in structured
         else:
-            supported = (
-                origin == "structured_salary"
-                and evidence == "/structured_salary"
-                and source.get("structured_salary") == {field: band[field] for field in _BAND}
-                and all(band[field] is None for field in _BAND_LABELS)
-            )
+            supported = False
         if not supported:
             raise SalaryBatchError("invalid_evidence")
         tier = (
@@ -475,7 +493,7 @@ class _Parser(argparse.ArgumentParser):
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = _Parser(description="Run provisional offline salary rules against one local batch.")
+    parser = _Parser(description="Run offline salary rules against one local batch.")
     parser.add_argument("--root", required=True, type=Path, help="Absolute owner-only directory")
     parser.add_argument("--input", required=True, help="Input JSONL leaf name")
     parser.add_argument("--output", required=True, help="New output JSONL leaf name")

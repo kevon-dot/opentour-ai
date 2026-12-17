@@ -34,6 +34,7 @@ MODULES = (
     "opentour_cell/pilot/__init__.py",
     "opentour_cell/pilot/salary_rules.py",
     "opentour_cell/pilot/salary_runner.py",
+    "opentour_cell/pilot/salary_vendor.py",
 )
 CHECKS = (
     "archive_integrity",
@@ -226,8 +227,17 @@ def _fixtures() -> tuple[bytes, bytes, list[dict[str, Any]]]:
     rows = []
     expected = []
     for listing, evidence, country, status, reason in statements:
-        identity = {"listing_id": listing, "input_version": "invented-v1"}
-        rows.append({**identity, "description_text": evidence, "countries": [country]})
+        identity = {"listing_id": listing, "input_version": _sha256(evidence.encode())}
+        rows.append(
+            {
+                **identity,
+                "title": "Fictional rehearsal role",
+                "description_text": evidence,
+                "countries": [country],
+                "location_text": None,
+                "structured_salary": None,
+            }
+        )
         bands = (
             [
                 {

@@ -24,6 +24,7 @@ MODULES = (
     "opentour_cell/pilot/__init__.py",
     "opentour_cell/pilot/salary_rules.py",
     "opentour_cell/pilot/salary_runner.py",
+    "opentour_cell/pilot/salary_vendor.py",
 )
 IMPORTS = frozenset(
     {
@@ -37,6 +38,7 @@ IMPORTS = frozenset(
         "hmac",
         "json",
         "opentour_cell.pilot.salary_rules",
+        "opentour_cell.pilot.salary_vendor",
         "os",
         "pathlib",
         "re",

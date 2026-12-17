@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from typing import Any
 
@@ -14,7 +15,8 @@ def _snapshot(
 ) -> dict[str, Any]:
     row: dict[str, Any] = {
         "listing_id": "invented-heading",
-        "input_version": "draft-v1",
+        "input_version": hashlib.sha256(description.encode()).hexdigest(),
+        "title": "Fictional heading example",
         "description_text": description,
         "countries": list(countries),
     }
